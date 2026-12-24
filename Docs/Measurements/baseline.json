@@ -1,0 +1,105 @@
+{
+  "attachMediaSeconds" : 13.959239999999999,
+  "backupMB" : 21.153749999999999,
+  "backupSeconds" : 45.132890000000003,
+  "boardNodes" : 1000,
+  "countsSeconds" : 0.0078200000000000006,
+  "createBoardSeconds" : 0.71296999999999999,
+  "createNotesSeconds" : 92.880380000000002,
+  "createPerNoteMs" : 9.2880400000000005,
+  "databaseMB" : 62.240839999999999,
+  "generateMediaSeconds" : 1.0909500000000001,
+  "importMediaSeconds" : 1.3165100000000001,
+  "importPerFile" : {
+    "medianMs" : 0.66000000000000003,
+    "p95Ms" : 2.0699999999999998,
+    "samples" : 1000,
+    "worstMs" : 145.685
+  },
+  "indexFlushSeconds" : 0,
+  "integrityCheckSeconds" : 0.86145000000000005,
+  "listAllNotesSeconds" : 0.078189999999999996,
+  "listNotebookSeconds" : 0.0058500000000000002,
+  "loadBoard" : {
+    "medianMs" : 9.3710000000000004,
+    "p95Ms" : 166.76400000000001,
+    "samples" : 20,
+    "worstMs" : 166.76400000000001
+  },
+  "machine" : {
+    "chip" : "Apple M6",
+    "cores" : 12,
+    "memoryGB" : 24,
+    "model" : "Mac18,5",
+    "os" : "Version 27.3 (Build 26C62)"
+  },
+  "media" : 1000,
+  "moveBoardCard" : {
+    "medianMs" : 0.109,
+    "p95Ms" : 0.35199999999999998,
+    "samples" : 50,
+    "worstMs" : 0.41399999999999998
+  },
+  "notes" : 10000,
+  "objectsMB" : 1.6950400000000001,
+  "openNote" : {
+    "medianMs" : 0.060999999999999999,
+    "p95Ms" : 0.121,
+    "samples" : 300,
+    "worstMs" : 0.36499999999999999
+  },
+  "peakMemoryMB" : 56.09375,
+  "reopenSeconds" : 0.0021199999999999999,
+  "restore100Seconds" : 2.42117,
+  "saveNote" : {
+    "medianMs" : 10.936,
+    "p95Ms" : 36.771000000000001,
+    "samples" : 200,
+    "worstMs" : 105.16800000000001
+  },
+  "searchCommonWord" : {
+    "medianMs" : 49.981999999999999,
+    "p95Ms" : 66.058999999999997,
+    "samples" : 25,
+    "worstMs" : 71.744
+  },
+  "searchHasMedia" : {
+    "medianMs" : 45.433999999999997,
+    "p95Ms" : 85.349000000000004,
+    "samples" : 25,
+    "worstMs" : 90.435000000000002
+  },
+  "searchNoHits" : {
+    "medianMs" : 0.039,
+    "p95Ms" : 0.055,
+    "samples" : 25,
+    "worstMs" : 0.129
+  },
+  "searchPrefix" : {
+    "medianMs" : 39.302,
+    "p95Ms" : 61.954999999999998,
+    "samples" : 25,
+    "worstMs" : 71.094999999999999
+  },
+  "searchRareToken" : {
+    "medianMs" : 0.13500000000000001,
+    "p95Ms" : 0.27800000000000002,
+    "samples" : 25,
+    "worstMs" : 0.502
+  },
+  "searchTwoWords" : {
+    "medianMs" : 30.663,
+    "p95Ms" : 38.154000000000003,
+    "samples" : 25,
+    "worstMs" : 40.18
+  },
+  "searchWithTag" : {
+    "medianMs" : 33.720999999999997,
+    "p95Ms" : 45.551000000000002,
+    "samples" : 25,
+    "worstMs" : 59.987000000000002
+  },
+  "tagsSeconds" : 0.0043400000000000001,
+  "trash100Seconds" : 1.13839,
+  "verifyBackupSeconds" : 20.93205
+}

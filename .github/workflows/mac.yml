@@ -1,0 +1,14 @@
+name: macOS package and application
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash Scripts/test.sh
+      - run: xcodegen generate
+      - run: xcodebuild -scheme ShadowNotes -configuration Release -derivedDataPath build/DD build
+      - run: codesign --verify --deep --strict build/DD/Build/Products/Release/ShadowNotes.app

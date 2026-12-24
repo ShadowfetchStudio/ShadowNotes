@@ -1,0 +1,20 @@
+{
+  "category" : "video",
+  "contentType" : "com.apple.quicktime-movie",
+  "copyMBPerSecond" : 607.18175490620138,
+  "copySeconds" : 3.3766834170000002,
+  "deduplicated" : true,
+  "fileMB" : 2050.2605628967285,
+  "linkSeconds" : 0.011750874999999999,
+  "machine" : {
+    "chip" : "Apple M6",
+    "cores" : 12,
+    "memoryGB" : 24,
+    "model" : "Mac18,5",
+    "os" : "Version 27.3 (Build 26C62)"
+  },
+  "peakMemoryAfterMB" : 14.6875,
+  "peakMemoryBeforeMB" : 8.5,
+  "sameFileAgainSeconds" : 3.2031005829999999,
+  "storedSizeMatches" : true
+}
