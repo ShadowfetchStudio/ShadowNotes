@@ -392,6 +392,14 @@ final class AttachmentTests: StoreTestCase {
 }
 
 final class BackupTests: StoreTestCase {
+    func testFailedReplacementKeepsExistingBackup() throws {
+        let original = Data("previous backup".utf8)
+        let destination = try tempFile("existing.zip", original)
+        let missing = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        XCTAssertThrowsError(try ArchiveTool.zip(directory: missing, to: destination))
+        XCTAssertEqual(try Data(contentsOf: destination), original)
+    }
+
     func buildWorkspace() throws -> (note: UUID, board: UUID, attachment: Attachment, notebook: UUID) {
         let nb = try store.createNotebook(name: "Project")
         let sub = try store.createNotebook(name: "Sub", parentID: nb.id)

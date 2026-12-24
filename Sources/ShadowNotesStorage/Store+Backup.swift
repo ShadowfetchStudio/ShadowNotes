@@ -54,7 +54,7 @@ enum ArchiveTool {
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice // Never block a child on an unread error pipe.
         try p.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
@@ -62,9 +62,11 @@ enum ArchiveTool {
     }
 
     static func zip(directory: URL, to destination: URL) throws {
-        try? FileManager.default.removeItem(at: destination)
-        let r = try run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--noextattr", directory.path, destination.path])
-        guard r.status == 0 else { throw StorageError("archive_failed", "The backup file could not be written. Check that there is enough free space.") }
+        // Keep the previous backup intact until a complete replacement is ready.
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let r = try run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--noextattr", directory.path, temporary.path])
+        guard r.status == 0, rename(temporary.path, destination.path) == 0 else { throw StorageError("archive_failed", "The backup file could not be written. Check that there is enough free space.") }
     }
 
     /// Inspects the archive listing before extracting anything, so traversal names and decompression bombs are refused up front.
@@ -82,7 +84,10 @@ enum ArchiveTool {
         let totals = try run("/usr/bin/zipinfo", ["-t", archive.path])
         // "N files, X bytes uncompressed, Y bytes compressed: Z%"
         let numbers = totals.output.split(whereSeparator: { !$0.isNumber }).compactMap { Int64($0) }
-        if numbers.count >= 3 {
+        guard totals.status == 0, numbers.count >= 3 else {
+            throw StorageError("archive_invalid", "Cannot verify the expanded size of this archive.")
+        }
+        do {
             let uncompressed = numbers[1], compressed = max(numbers[2], 1)
             let free = (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max
             if uncompressed > maxUncompressedBytes || (uncompressed > 512 * 1024 * 1024 && uncompressed / compressed > 200) {
