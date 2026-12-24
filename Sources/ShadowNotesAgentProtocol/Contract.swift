@@ -59,7 +59,7 @@ public enum AgentContract {
             case .search: return "Search shared notes and boards. Returns short snippets, stable IDs and match metadata."
             case .getNote: return "Read one shared note: structured blocks, a Markdown rendering, revision and attachment metadata."
             case .listAttachments: return "List metadata of the files attached to a shared note or board. Never returns filesystem paths."
-            case .readAttachment: return "Read extracted text of a shared attachment (bounded). Raw bytes need `binary: true` and the Propose permission or higher."
+            case .readAttachment: return "Read extracted text of a shared attachment (bounded). Only managed copies support raw bytes, with `binary: true`, explicit file access and Propose permission or higher."
             case .listBoards: return "List shared brainstorm boards."
             case .getBoard: return "Read a shared board's cards and connections, paginated."
             case .proposeNote: return "Suggest a new note. Nothing is saved until the user accepts it in ShadowNotes."
@@ -118,9 +118,9 @@ public enum AgentContract {
             case .readAttachment:
                 return obj([
                     "attachmentId": id("Attachment ID from list_attachments or get_note."),
-                    "offset": int("Character offset (text) or byte offset (binary).", max: Int(Int32.max)),
+                    "offset": int("Character offset (text) or byte offset (binary).", max: 1_000_000_000_000),
                     "maxChars": int("Maximum characters of text to return.", min: 1, max: Limits.maxAttachmentTextChars),
-                    "binary": ["type": "boolean", "description": "Return raw bytes as base64 (≤ 5 MB per call). Requires the Propose permission or higher."],
+                    "binary": ["type": "boolean", "description": "Return raw bytes as base64 (≤ 5 MB per call). Copied files only. Requires explicit file access and the Propose permission or higher."],
                 ], required: ["attachmentId"])
             case .listBoards:
                 return obj(["notebookId": id("Restrict to one shared notebook."), "limit": int("Boards per page.", min: 1, max: Limits.maxSearchResults), "cursor": cursor])

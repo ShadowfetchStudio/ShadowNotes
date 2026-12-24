@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import ShadowNotesCore
 import ShadowNotesStorage
 import ShadowNotesAgentProtocol
@@ -45,7 +46,7 @@ public final class AgentService: @unchecked Sendable {
         case .expired:
             return AgentResponse(id: request.id, error: AgentError(.expired, "This connection has expired. Renew it in ShadowNotes → Settings → Connected Agents."))
         }
-        let toolName = String(request.tool.prefix(80))
+        let toolName = AgentContract.Tool(rawValue: request.tool)?.rawValue ?? "unknown"
         func fail(_ error: AgentError) -> AgentResponse {
             store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
                                                summary: Self.failureSummary(error), succeeded: false, errorCode: error.code))
@@ -58,13 +59,15 @@ public final class AgentService: @unchecked Sendable {
             return fail(AgentError(.forbidden, "This connection has “\(client.permission.label)” access. “\(tool.rawValue)” needs “\(AgentPermission(rawValue: tool.requiredPermission)?.label ?? tool.requiredPermission)”. Only the user can change that, in ShadowNotes."))
         }
         let info = [request.client?.name, request.client?.version].compactMap { $0 }.joined(separator: " ")
-        let clientInfo = info.isEmpty ? nil : info + " via " + (request.client?.transport ?? transport)
-        store.recordAgentSeen(client.id, handshake: tool == .status, clientInfo: clientInfo)
+        // Client metadata is self-reported. Never store a pasted setup token or a local path.
+        let display = info + " via " + (request.client?.transport ?? transport)
+        let clientInfo = info.isEmpty || display.contains("sn1_") || display.contains("/") || display.contains("\\") ? nil : display
 
         do {
             let args = request.arguments?.objectValue ?? [:]
             if let raw = request.arguments, !raw.isNull, raw.objectValue == nil { throw AgentError(.invalidArgument, "`arguments` must be an object.") }
             let outcome = try dispatch(tool, args: args, client: client, idempotencyKey: request.idempotencyKey ?? args["idempotencyKey"]?.stringValue)
+            store.recordAgentSeen(client.id, handshake: tool == .status, clientInfo: clientInfo)
             store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
                                                summary: outcome.summary, itemCount: outcome.items, byteCount: outcome.bytes))
             return AgentResponse(id: request.id, result: outcome.result)
@@ -99,7 +102,7 @@ public final class AgentService: @unchecked Sendable {
         if due { lastAuthFailureLogged = Date() }
         lock.unlock()
         guard due else { return }
-        store.recordActivity(AgentActivity(clientID: nil, clientName: "Unknown client", at: store.now(), tool: String(tool.prefix(80)),
+        store.recordActivity(AgentActivity(clientID: nil, clientName: "Unknown client", at: store.now(), tool: AgentContract.Tool(rawValue: tool)?.rawValue ?? "unknown",
                                            summary: "Rejected a request with an invalid token", succeeded: false, errorCode: "unauthorized"))
     }
 
@@ -165,10 +168,32 @@ public final class AgentService: @unchecked Sendable {
 
     private func iso(_ date: Date) -> JSONValue { .string(ISO8601DateFormatter().string(from: date)) }
 
-    private func itemJSON(_ item: ItemSummary) -> [String: JSONValue] {
+    private func itemJSON(_ item: ItemSummary, scope: AccessScope) -> [String: JSONValue] {
         ["id": .string(item.id.uuidString), "kind": .string(item.kind.rawValue), "title": .string(item.title),
-         "notebookId": item.notebookID.map { .string($0.uuidString) } ?? .null, "revision": .number(Double(item.revision)),
+         "notebookId": item.notebookID.flatMap { scope.notebookIDs.contains($0) ? JSONValue.string($0.uuidString) : nil } ?? .null, "revision": .number(Double(item.revision)),
          "modifiedAt": iso(item.modifiedAt), "tags": .array(item.tags.map { .string($0) })]
+    }
+
+    // Item-level grants do not grant access to the notebook or linked targets.
+    private func hiddenLink(_ url: String, scope: AccessScope) -> Bool {
+        guard url.lowercased().hasPrefix("shadownotes:") else { return false }
+        guard let id = ItemLink.itemID(from: url), let target = store.item(id) else { return true }
+        return !scope.allows(target)
+    }
+
+    private func scopedBlock(_ original: ContentBlock, scope: AccessScope) -> ContentBlock {
+        var block = original
+        if hiddenLink(block.url, scope: scope) {
+            if block.linkTitle == block.url { block.linkTitle = "Private link" }
+            block.url = ""
+        }
+        for i in block.runs.indices {
+            if let url = block.runs[i].link, hiddenLink(url, scope: scope) {
+                if block.runs[i].text == url { block.runs[i].text = "Private link" }
+                block.runs[i].link = nil
+            }
+        }
+        return block
     }
 
     private func attachmentJSON(_ a: Attachment) -> JSONValue {
@@ -181,6 +206,25 @@ public final class AgentService: @unchecked Sendable {
         if let w = a.pixelWidth, let h = a.pixelHeight { o["pixelWidth"] = .number(Double(w)); o["pixelHeight"] = .number(Double(h)) }
         if let d = a.duration { o["durationSeconds"] = .number(d) }
         return .object(o)
+    }
+
+    /// Raw reads are limited to immutable, managed copies. A linked original can change
+    /// after the user reviewed it, so the bridge never opens one for a client.
+    private func openCopy(_ attachment: Attachment) throws -> FileHandle {
+        let unavailable = AgentError(.unavailable, "The copied file is unavailable or has changed.")
+        guard attachment.storage == .copied, let sha = attachment.sha256,
+              sha.utf8.count == 64, sha.allSatisfy({ $0.isHexDigit }),
+              let url = store.resolve(attachment).url,
+              url.resolvingSymlinksInPath() == store.paths.objects.resolvingSymlinksInPath()
+                .appendingPathComponent(String(sha.prefix(2))).appendingPathComponent(sha) else { throw unavailable }
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw unavailable }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == attachment.byteSize else {
+            Darwin.close(fd)
+            throw unavailable
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     private func proposalJSON(_ p: Proposal) -> JSONValue {
@@ -246,6 +290,7 @@ public final class AgentService: @unchecked Sendable {
                                "sharedNotebooks": .number(Double(client.notebookIDs.count)), "sharedItems": .number(Double(client.itemIDs.count)),
                                "inboxShared": .bool(client.includesInbox), "pendingProposals": .number(Double(pending)),
                                "expiresAt": client.expiresAt.map(iso) ?? .null],
+                "binaryReads": .bool(client.allowsBinary && client.permission >= .propose),
                 "capabilities": .array(AgentContract.tools(allowedBy: client.permission.rawValue).map { .string($0.rawValue) }),
                 "limits": ["maxSearchResults": .number(Double(AgentContract.Limits.maxSearchResults)), "maxImportBytes": .number(Double(AgentContract.Limits.maxImportBytes)),
                            "requestsPerMinute": .number(Double(AgentContract.Limits.requestsPerMinute))],
@@ -281,8 +326,11 @@ public final class AgentService: @unchecked Sendable {
             hits = Array(hits.prefix(limit))
             var bytes = 0
             let results = hits.map { hit -> JSONValue in
-                var o = itemJSON(hit.item)
-                let snippet = String(hit.plainSnippet.prefix(AgentContract.Limits.maxSnippetLength))
+                var o = itemJSON(hit.item, scope: scope)
+                // Indexed excerpts flatten link targets into plain strings. Never expose
+                // an internal URL through a snippet that cannot be scoped structurally.
+                let snippet = hit.plainSnippet.localizedCaseInsensitiveContains("shadownotes:") ? "" :
+                    String(hit.plainSnippet.prefix(AgentContract.Limits.maxSnippetLength))
                 bytes += snippet.utf8.count + hit.item.title.utf8.count
                 o["snippet"] = .string(snippet)
                 o["matchedField"] = .string(hit.matchedField)
@@ -294,16 +342,17 @@ public final class AgentService: @unchecked Sendable {
         case .getNote:
             let item = try visible(try uuid(args, "id")!, kind: .note, scope: scope)
             let content = try store.note(item.id)
+            guard scope.allows(content.item) else { throw Self.notFound }
             let offset = try int(args, "blockOffset", default: 0, min: 0, max: 100_000)
             let limit = try int(args, "blockLimit", default: AgentContract.Limits.maxPageSize, min: 1, max: AgentContract.Limits.maxPageSize)
-            let page = Array(content.blocks.dropFirst(offset).prefix(limit))
+            let page = content.blocks.dropFirst(offset).prefix(limit).map { scopedBlock($0, scope: scope) }
             var markdown = Markdown.export(title: "", blocks: page, attachmentPath: { "attachment:" + $0.uuidString },
                                            itemTitle: { id in self.store.item(id).flatMap { scope.allows($0) ? $0.displayTitle : nil } })
             var truncated = false
             if markdown.utf8.count > AgentContract.Limits.maxMarkdownBytes {
                 markdown = String(decoding: Data(markdown.utf8.prefix(AgentContract.Limits.maxMarkdownBytes)), as: UTF8.self); truncated = true
             }
-            var o = itemJSON(content.item)
+            var o = itemJSON(content.item, scope: scope)
             o["createdAt"] = iso(content.item.createdAt)
             o["provenance"] = .string(content.item.provenance.rawValue)
             o["blockCount"] = .number(Double(content.blocks.count))
@@ -323,13 +372,16 @@ public final class AgentService: @unchecked Sendable {
             let id = try uuid(args, "attachmentId")!
             guard let a = store.attachment(id),
                   store.itemIDs(referencing: id).contains(where: { self.store.item($0).map(scope.allows) ?? false }) else { throw Self.notFound }
-            let offset = try int(args, "offset", default: 0, min: 0, max: Int(Int32.max))
+            let offset = try int(args, "offset", default: 0, min: 0, max: 1_000_000_000_000)
             if args["binary"]?.boolValue == true {
-                guard client.permission >= .propose else { throw AgentError(.forbidden, "Reading raw file bytes needs the “Propose changes” permission or higher.") }
-                guard let url = store.resolve(a).url, let handle = try? FileHandle(forReadingFrom: url) else { throw AgentError(.unavailable, "The file is not available on this Mac right now.") }
+                guard client.allowsBinary, client.permission >= .propose else {
+                    throw AgentError(.forbidden, "Raw file access requires explicit permission and at least Propose changes.")
+                }
+                guard a.storage == .copied else { throw AgentError(.forbidden, "Raw access only applies to files copied into ShadowNotes.") }
+                let handle = try openCopy(a)
                 defer { try? handle.close() }
-                try? handle.seek(toOffset: UInt64(offset))
-                let data = (try? handle.read(upToCount: AgentContract.Limits.maxAttachmentReadBytes)) ?? Data()
+                try handle.seek(toOffset: UInt64(offset))
+                let data = try handle.read(upToCount: AgentContract.Limits.maxAttachmentReadBytes) ?? Data()
                 let next = Int64(offset + data.count) < a.byteSize ? JSONValue.number(Double(offset + data.count)) : .null
                 return Outcome(result: ["attachmentId": .string(id.uuidString), "filename": .string(a.filename), "contentType": .string(a.contentType),
                                         "byteSize": .number(Double(a.byteSize)), "dataBase64": .string(data.base64EncodedString()), "nextOffset": next],
@@ -338,9 +390,12 @@ public final class AgentService: @unchecked Sendable {
             let maxChars = try int(args, "maxChars", default: 20_000, min: 1, max: AgentContract.Limits.maxAttachmentTextChars)
             var text = a.extractedText ?? ""
             var source = text.isEmpty ? "none" : "extracted"
-            if text.isEmpty, a.category == .text, a.byteSize <= 8 * 1024 * 1024, let url = store.resolve(a).url,
-               let data = try? Data(contentsOf: url, options: .mappedIfSafe), let s = String(data: data, encoding: .utf8) {
-                text = s; source = "file"
+            if text.isEmpty, a.category == .text, a.storage == .copied, a.byteSize <= 8 * 1024 * 1024,
+               let handle = try? openCopy(a) {
+                defer { try? handle.close() }
+                if let data = try handle.read(upToCount: 8 * 1024 * 1024), let s = String(data: data, encoding: .utf8) {
+                    text = s; source = "file"
+                }
             }
             let slice = String(text.dropFirst(offset).prefix(maxChars))
             let next = offset + slice.count < text.count ? JSONValue.number(Double(offset + slice.count)) : .null
@@ -357,13 +412,15 @@ public final class AgentService: @unchecked Sendable {
                 query.notebookID = nb
             }
             let hits = store.search(query, access: scope)
-            let boards = hits.prefix(limit).map { JSONValue.object(itemJSON($0.item)) }
+            let boards = hits.prefix(limit).map { JSONValue.object(itemJSON($0.item, scope: scope)) }
             return Outcome(result: ["boards": .array(Array(boards)), "nextCursor": hits.count > limit ? .string(String(offset + limit)) : .null],
                            summary: "Listed \(boards.count) shared board\(boards.count == 1 ? "" : "s")", items: boards.count)
 
         case .getBoard:
             let item = try visible(try uuid(args, "id")!, kind: .board, scope: scope)
-            let doc = try store.board(item.id).document
+            let board = try store.board(item.id)
+            guard scope.allows(board.item) else { throw Self.notFound }
+            let doc = board.document
             let limit = try int(args, "limit", default: 200, min: 1, max: AgentContract.Limits.maxPageSize)
             let nodeOffset = try cursor(args, "nodeCursor"), edgeOffset = try cursor(args, "edgeCursor")
             let nodes = Array(doc.nodes.dropFirst(nodeOffset).prefix(limit)), edges = Array(doc.edges.dropFirst(edgeOffset).prefix(limit))
@@ -372,7 +429,7 @@ public final class AgentService: @unchecked Sendable {
                 bytes += n.plainText.utf8.count
                 var o: [String: JSONValue] = ["id": .string(n.id.uuidString), "kind": .string(n.kind.rawValue), "text": .string(n.text),
                                               "x": .number(n.x), "y": .number(n.y), "width": .number(n.width), "height": .number(n.height), "color": .string(n.color)]
-                if !n.url.isEmpty { o["url"] = .string(n.url) }
+                if !n.url.isEmpty, !hiddenLink(n.url, scope: scope) { o["url"] = .string(n.url) }
                 if !n.checklist.isEmpty { o["checklist"] = .array(n.checklist.map { ["text": .string($0.text), "done": .bool($0.done)] }) }
                 if let a = n.attachmentID { o["attachmentId"] = .string(a.uuidString) }
                 // A note card only reveals its target when the target itself is shared.
@@ -382,7 +439,7 @@ public final class AgentService: @unchecked Sendable {
             let edgeJSON = edges.map { e -> JSONValue in
                 ["id": .string(e.id.uuidString), "from": .string(e.from.uuidString), "to": .string(e.to.uuidString), "label": .string(e.label), "directed": .bool(e.directed)]
             }
-            var o = itemJSON(item)
+            var o = itemJSON(board.item, scope: scope)
             o["nodeCount"] = .number(Double(doc.nodes.count)); o["edgeCount"] = .number(Double(doc.edges.count))
             o["nodes"] = .array(nodeJSON); o["edges"] = .array(edgeJSON)
             o["nextNodeCursor"] = nodeOffset + nodes.count < doc.nodes.count ? .string(String(nodeOffset + nodes.count)) : .null

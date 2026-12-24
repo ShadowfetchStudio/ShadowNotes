@@ -24,6 +24,7 @@ public final class AgentBridge: @unchecked Sendable {
     private var acceptThread: Thread?
     private var connections = Set<Int32>()
     private var httpListener: NWListener?
+    private var httpConnections: [ObjectIdentifier: NWConnection] = [:]
     private var boundHTTPPort: UInt16?
     private let httpQueue = DispatchQueue(label: "shadownotes.agent.http")
 
@@ -175,7 +176,10 @@ public final class AgentBridge: @unchecked Sendable {
             default: break
             }
         }
-        listener.newConnectionHandler = { [weak self] connection in self?.serveHTTP(connection) }
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            guard let self, let listener else { connection.cancel(); return }
+            self.serveHTTP(connection, listener: listener)
+        }
         listener.start(queue: httpQueue)
         guard ready.wait(timeout: .now() + 5) == .success, failure == nil, let actual = listener.port?.rawValue else {
             listener.cancel()
@@ -188,7 +192,10 @@ public final class AgentBridge: @unchecked Sendable {
         lock.lock()
         let listener = httpListener
         httpListener = nil; boundHTTPPort = nil
+        let open = httpConnections
+        httpConnections.removeAll()
         lock.unlock()
+        for connection in open.values { connection.cancel() }
         guard let listener else { return }
         // Wait briefly for the port to really close, so "off" means off by the time this returns.
         let closed = DispatchSemaphore(value: 0)
@@ -197,11 +204,30 @@ public final class AgentBridge: @unchecked Sendable {
         _ = closed.wait(timeout: .now() + 2)
     }
 
-    private func serveHTTP(_ connection: NWConnection) {
+    private func serveHTTP(_ connection: NWConnection, listener: NWListener) {
         // Belt and braces: the listener is bound to 127.0.0.1, and anything not from loopback is dropped anyway.
         if case .hostPort(let host, _) = connection.endpoint {
             let text = "\(host)"
             guard text.hasPrefix("127.") || text == "::1" || text == "localhost" else { connection.cancel(); return }
+        }
+        let id = ObjectIdentifier(connection)
+        lock.lock()
+        guard httpListener === listener, httpConnections.count < Self.maxConnections else {
+            lock.unlock()
+            connection.cancel()
+            return
+        }
+        httpConnections[id] = connection
+        lock.unlock()
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .cancelled, .failed:
+                guard let self else { return }
+                self.lock.lock()
+                self.httpConnections[id] = nil
+                self.lock.unlock()
+            default: break
+            }
         }
         connection.start(queue: httpQueue)
         receiveHTTP(connection, buffer: Data())
@@ -211,6 +237,10 @@ public final class AgentBridge: @unchecked Sendable {
     private func receiveHTTP(_ connection: NWConnection, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, complete, error in
             guard let self else { connection.cancel(); return }
+            self.lock.lock()
+            let active = self.httpConnections[ObjectIdentifier(connection)] === connection
+            self.lock.unlock()
+            guard active else { connection.cancel(); return }
             var buffer = buffer
             if let data { buffer.append(data) }
             if buffer.count > AgentContract.Limits.maxRequestBytes + 16_384 {
@@ -254,7 +284,8 @@ public final class AgentBridge: @unchecked Sendable {
         if request.headers["origin"] != nil || request.method == "OPTIONS" {
             return (403, AgentResponse(id: "", error: AgentError(.forbidden, "Browser requests are not accepted.")))
         }
-        if let host = request.headers["host"]?.lowercased(), !(host.hasPrefix("127.0.0.1") || host.hasPrefix("localhost")) {
+        guard let host = request.headers["host"]?.lowercased(), let port = httpPort,
+              ["127.0.0.1", "localhost", "127.0.0.1:\(port)", "localhost:\(port)"].contains(host) else {
             return (403, AgentResponse(id: "", error: AgentError(.forbidden, "Unexpected Host header.")))
         }
         let auth = request.headers["authorization"] ?? ""
