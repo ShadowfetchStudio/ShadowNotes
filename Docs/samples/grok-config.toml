@@ -1,0 +1,8 @@
+# Grok CLI — add to ~/.grok/config.toml (all folders) or <project>/.grok/config.toml (that folder only).
+# Tested with grok 1.0.116. A project-level file only loads after you trust the folder (`grok --trust …`).
+# Replace the helper path if ShadowNotes is not in /Applications, and paste your own token.
+
+[mcp_servers.shadownotes]
+command = "/Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent"
+args = ["mcp"]
+env = { SHADOWNOTES_TOKEN = "sn1_PASTE_YOUR_TOKEN_HERE" }

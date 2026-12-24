@@ -6,3 +6,6 @@ DerivedData/
 .DS_Store
 dist/
 *.xcresult
+.build-agent/
+.build-board/
+.build-settings/

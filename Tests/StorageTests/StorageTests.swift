@@ -295,6 +295,8 @@ final class AttachmentTests: StoreTestCase {
 
         let n1 = try store.createNote(in: nil, title: "one", blocks: [ContentBlock(kind: .image, attachmentID: a.id)])
         let n2 = try store.createNote(in: nil, title: "two", blocks: [ContentBlock(kind: .image, attachmentID: a.id)])
+        // `b` has the same bytes as `a`; a third note keeps it referenced for the whole test.
+        _ = try store.createNote(in: nil, title: "three", blocks: [ContentBlock(kind: .image, attachmentID: b.id)])
         store.trashItems([n1.id]); try store.deletePermanently([n1.id])
         XCTAssertEqual(store.collectGarbage(retention: 0), 0)
         XCTAssertNotNil(store.attachment(a.id), "an attachment used by another note must survive")
@@ -305,7 +307,6 @@ final class AttachmentTests: StoreTestCase {
         try store.emptyTrash()
         store.collectGarbage(retention: 3600)
         XCTAssertNotNil(store.attachment(a.id), "retention window protects recent attachments")
-        _ = try store.createNote(in: nil, title: "three", blocks: [ContentBlock(kind: .image, attachmentID: b.id)])
         store.collectGarbage(retention: 0)
         XCTAssertNil(store.attachment(a.id))
         XCTAssertNotNil(store.resolve(b).url, "the object stays while another attachment row uses it")

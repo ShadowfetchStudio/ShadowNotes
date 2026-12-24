@@ -1,0 +1,588 @@
+import SwiftUI
+import AppKit
+import AVKit
+import PDFKit
+import ShadowNotesCore
+import ShadowNotesStorage
+import ShadowNotesMedia
+
+/// State for one embedded block. Changes flow back into the text view as undoable edits.
+@MainActor
+final class EmbedModel: ObservableObject {
+    @Published var block: ContentBlock
+    weak var textView: NoteTextView?
+    let services: AppServices
+    private var observer: NSObjectProtocol?
+
+    init(block: ContentBlock, textView: NoteTextView, services: AppServices) {
+        self.block = block
+        self.textView = textView
+        self.services = services
+        observer = NotificationCenter.default.addObserver(forName: .embedBlockDidChange, object: textView, queue: .main) { [weak self] note in
+            guard let updated = note.userInfo?["block"] as? ContentBlock else { return }
+            MainActor.assumeIsolated { if updated.id == self?.block.id, self?.block != updated { self?.block = updated } }
+        }
+    }
+
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+
+    func update(_ actionName: String, _ mutate: (inout ContentBlock) -> Void) {
+        var copy = block
+        mutate(&copy)
+        guard copy != block else { return }
+        block = copy
+        textView?.updateEmbed(copy, actionName: actionName)
+    }
+
+    func remove() { textView?.removeEmbed(block.id) }
+    func select() { textView?.selectEmbed(block.id) }
+
+    var attachment: Attachment? { block.attachmentID.flatMap { services.store.attachment($0) } }
+}
+
+struct EmbedContainerView: View {
+    @ObservedObject var model: EmbedModel
+    @ObservedObject var services: AppServices
+
+    var body: some View {
+        Group {
+            switch model.block.kind {
+            case .image: ImageEmbed(model: model)
+            case .video, .audio: PlayerEmbed(model: model)
+            case .pdf: PDFEmbed(model: model)
+            case .file: FileEmbed(model: model)
+            case .link: LinkEmbed(model: model)
+            case .table: TableEmbed(model: model)
+            case .code: CodeEmbed(model: model)
+            case .divider:
+                Rectangle().fill(Theme.separator).frame(height: 1).frame(maxHeight: .infinity).padding(.horizontal, 2)
+                    .accessibilityLabel("Divider")
+            default: EmptyView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .id(services.attachmentGeneration)
+        .contextMenu { EmbedMenuItems(model: model) }
+    }
+}
+
+/// Menu shared by the "more" button and the context menu of every embedded block.
+struct EmbedMenuItems: View {
+    @ObservedObject var model: EmbedModel
+    var body: some View {
+        if let a = model.attachment {
+            if model.block.kind == .image || model.block.kind == .video {
+                Menu("Size") {
+                    ForEach([("Small", 0.4), ("Medium", 0.6), ("Large", 0.8), ("Full Width", 1.0)], id: \.0) { label, value in
+                        Button(label) { model.update("Resize") { $0.widthFraction = value } }
+                    }
+                }
+            }
+            Button("Preview") { model.services.previewAttachmentID = a.id }
+            if a.category != .other { Button("Open in Default App") { model.services.openExternally(a) } }
+            Button("Show in Finder") { model.services.reveal(a) }
+            Button("Export a Copy…") { model.services.export(a) }
+            if a.storage == .linked {
+                Divider()
+                Button("Relink…") { model.services.relink(a) }
+                Button("Copy into Notebook") {
+                    do { try model.services.store.convertLinkedToCopied(a.id) } catch { model.services.report(error) }
+                }
+            }
+            Divider()
+        }
+        Button("Remove from Note", role: .destructive) { model.remove() }
+    }
+}
+
+struct EmbedMoreButton: View {
+    @ObservedObject var model: EmbedModel
+    var body: some View {
+        Menu { EmbedMenuItems(model: model) } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.secondaryInk) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Options for this item").accessibilityLabel("Options")
+    }
+}
+
+/// Caption line under media: editable text on the left, options on the right.
+struct CaptionRow: View {
+    @ObservedObject var model: EmbedModel
+    @State private var caption = ""
+    @State private var showAlt = false
+    @State private var alt = ""
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField("Add a caption", text: $caption)
+                .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
+                .onSubmit { commit() }
+                .onChange(of: caption) { _, new in if new != model.block.caption { model.update("Edit Caption") { $0.caption = new } } }
+            if model.attachment?.storage == .linked { StatusPill(symbol: "link", text: "Linked") }
+            if model.block.kind == .image {
+                Button { alt = model.block.altText; showAlt = true } label: { Text("Alt").font(.system(size: 10.5, weight: .semibold)) }
+                    .buttonStyle(.borderless).help("Describe this image for VoiceOver")
+                    .popover(isPresented: $showAlt) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Description for VoiceOver").font(.headline)
+                            TextField("What does this image show?", text: $alt, axis: .vertical).lineLimit(3...6).frame(width: 280)
+                            HStack { Spacer(); Button("Done") { model.update("Edit Description") { $0.altText = alt }; showAlt = false }.keyboardShortcut(.defaultAction) }
+                        }.padding(14)
+                    }
+            }
+            EmbedMoreButton(model: model)
+        }
+        .frame(height: 26)
+        .onAppear { caption = model.block.caption }
+        .onChange(of: model.block.caption) { _, new in if new != caption { caption = new } }
+    }
+
+    private func commit() { model.update("Edit Caption") { $0.caption = caption } }
+}
+
+struct MissingFileView: View {
+    @ObservedObject var model: EmbedModel
+    var body: some View {
+        let a = model.attachment
+        HStack(spacing: 12) {
+            Image(systemName: "questionmark.folder").font(.system(size: 24)).foregroundStyle(Theme.tertiaryInk)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(a?.filename ?? "Missing file").font(.system(size: 13, weight: .medium))
+                Text(a?.storage == .linked ? "The original file was moved or deleted. Relink to point to it again."
+                     : (a == nil ? "This file is no longer part of the notebook." : "The stored copy could not be found. Restore it from a backup."))
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk)
+            }
+            Spacer()
+            if let a, a.storage == .linked { Button("Relink…") { model.services.relink(a) } }
+            EmbedMoreButton(model: model)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+    }
+}
+
+// MARK: - Image
+
+struct ImageEmbed: View {
+    @ObservedObject var model: EmbedModel
+    @State private var image: NSImage?
+    @State private var missing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            GeometryReader { geo in
+                Group {
+                    if missing { MissingFileView(model: model) }
+                    else if let image {
+                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .frame(width: geo.size.width * model.block.widthFraction, height: geo.size.height, alignment: .topLeading)
+                            .onTapGesture(count: 2) { if let id = model.block.attachmentID { model.services.previewAttachmentID = id } }
+                            .onTapGesture { model.select() }
+                            .accessibilityLabel(model.block.altText.isEmpty ? (model.block.caption.isEmpty ? "Image" : model.block.caption) : model.block.altText)
+                            .accessibilityAddTraits(.isImage)
+                            .help("Double-click to zoom")
+                    } else {
+                        RoundedRectangle(cornerRadius: 8).fill(Theme.codeBackground)
+                            .frame(width: geo.size.width * model.block.widthFraction)
+                            .overlay(ProgressView().controlSize(.small))
+                    }
+                }
+            }
+            CaptionRow(model: model)
+        }
+        .task(id: model.block.attachmentID) { await load() }
+    }
+
+    private func load() async {
+        guard let a = model.attachment, model.services.store.resolve(a).url != nil else { missing = true; return }
+        missing = false
+        if let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1600) { image = thumb } else { missing = true }
+    }
+}
+
+// MARK: - Video and audio
+
+/// Hosts AVPlayerView. The player is created only when the user presses play; nothing ever autoplays.
+struct PlayerEmbed: View {
+    @ObservedObject var model: EmbedModel
+    @State private var player: AVPlayer?
+    @State private var poster: NSImage?
+    @State private var state: LoadState = .idle
+    enum LoadState { case idle, unplayable, missing }
+
+    var body: some View {
+        let isVideo = model.block.kind == .video
+        VStack(alignment: .leading, spacing: 4) {
+            GeometryReader { geo in
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8).fill(isVideo ? Color.black : Theme.codeBackground)
+                    switch state {
+                    case .missing: MissingFileView(model: model)
+                    case .unplayable:
+                        VStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle").font(.title2)
+                            Text("This \(isVideo ? "video" : "audio") uses a format this Mac can't play.").font(.system(size: 12.5))
+                            if let a = model.attachment { Button("Show in Finder") { model.services.reveal(a) } }
+                        }.foregroundStyle(isVideo ? Color.white : Theme.ink).padding()
+                    case .idle:
+                        if let player {
+                            PlayerViewRepresentable(player: player, isVideo: isVideo).clipShape(RoundedRectangle(cornerRadius: 8))
+                        } else {
+                            if let poster, isVideo { Image(nsImage: poster).resizable().aspectRatio(contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 8)) }
+                            Button(action: start) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "play.circle.fill").font(.system(size: isVideo ? 52 : 30)).symbolRenderingMode(.palette)
+                                        .foregroundStyle(isVideo ? Color.white : Theme.paper, isVideo ? Color.black.opacity(0.55) : Theme.accent)
+                                    if !isVideo, let a = model.attachment {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(a.filename).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink).lineLimit(1)
+                                            Text([a.duration.map(ByteFormat.duration), ByteFormat.string(a.byteSize)].compactMap { $0 }.joined(separator: " · "))
+                                                .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
+                                        }
+                                        Spacer()
+                                    }
+                                }.padding(.horizontal, isVideo ? 0 : 14)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Play \(model.attachment?.filename ?? (isVideo ? "video" : "audio"))")
+                            .keyboardShortcut(.none)
+                            if isVideo, let d = model.attachment?.duration {
+                                Text(ByteFormat.duration(d)).font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.white)
+                                    .padding(.horizontal, 6).padding(.vertical, 2).background(Capsule().fill(.black.opacity(0.6)))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(8)
+                            }
+                        }
+                    }
+                }
+                .frame(width: geo.size.width * (isVideo ? model.block.widthFraction : 1), height: geo.size.height, alignment: .topLeading)
+            }
+            CaptionRow(model: model)
+        }
+        .task(id: model.block.attachmentID) { await prepare() }
+        .onDisappear { player?.pause() }
+    }
+
+    private func prepare() async {
+        guard let a = model.attachment, let url = model.services.store.resolve(a).url else { state = .missing; return }
+        let info = await MediaInspector.inspect(url: url, category: a.category)
+        if !info.isPlayable { state = .unplayable; return }
+        state = .idle
+        if a.category == .video { poster = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1280) }
+    }
+
+    private func start() {
+        guard let a = model.attachment, let url = model.services.store.resolve(a).url else { state = .missing; return }
+        let p = AVPlayer(url: url)
+        player = p
+        p.play()
+    }
+}
+
+struct PlayerViewRepresentable: NSViewRepresentable {
+    let player: AVPlayer
+    let isVideo: Bool
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.showsFullScreenToggleButton = isVideo
+        view.allowsPictureInPicturePlayback = isVideo
+        view.player = player
+        view.setAccessibilityLabel(isVideo ? "Video player" : "Audio player")
+        return view
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) { if view.player !== player { view.player = player } }
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player?.pause(); view.player = nil }
+}
+
+// MARK: - PDF
+
+struct PDFEmbed: View {
+    @ObservedObject var model: EmbedModel
+    @StateObject private var controller = PDFController()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.richtext").foregroundStyle(Theme.accent)
+                Text(model.attachment?.filename ?? "PDF").font(.system(size: 12.5, weight: .medium)).lineLimit(1)
+                Spacer()
+                if controller.pageCount > 0 {
+                    Button { controller.go(-1) } label: { Image(systemName: "chevron.up") }.help("Previous page").disabled(controller.page <= 1)
+                    Text("\(controller.page) of \(controller.pageCount)").font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.secondaryInk)
+                        .accessibilityLabel("Page \(controller.page) of \(controller.pageCount)")
+                    Button { controller.go(1) } label: { Image(systemName: "chevron.down") }.help("Next page").disabled(controller.page >= controller.pageCount)
+                    Button { controller.zoom(1 / 1.2) } label: { Image(systemName: "minus.magnifyingglass") }.help("Zoom out")
+                    Button { controller.zoom(1.2) } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom in")
+                }
+                EmbedMoreButton(model: model)
+            }
+            .buttonStyle(.borderless).padding(.horizontal, 10).frame(height: 34)
+            Divider()
+            if controller.failed { MissingFileView(model: model) } else { PDFViewRepresentable(controller: controller) }
+        }
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.cornerRadius))
+        .padding(.bottom, 6)
+        .task(id: model.block.attachmentID) {
+            guard let a = model.attachment, let url = model.services.store.resolve(a).url else { controller.failed = true; return }
+            controller.load(url)
+        }
+    }
+}
+
+@MainActor
+final class PDFController: ObservableObject {
+    @Published var page = 1
+    @Published var pageCount = 0
+    @Published var failed = false
+    let view = PDFView()
+    private var observer: NSObjectProtocol?
+
+    func load(_ url: URL) {
+        guard let doc = PDFDocument(url: url) else { failed = true; return }
+        view.document = doc
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.backgroundColor = Theme.NS.codeBackground
+        pageCount = doc.pageCount
+        observer = NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: view, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let current = self.view.currentPage, let doc = self.view.document else { return }
+                self.page = doc.index(for: current) + 1
+            }
+        }
+    }
+    func go(_ delta: Int) { if delta > 0 { view.goToNextPage(nil) } else { view.goToPreviousPage(nil) } }
+    func zoom(_ factor: CGFloat) { view.autoScales = false; view.scaleFactor = min(max(view.scaleFactor * factor, 0.25), 6) }
+    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+}
+
+struct PDFViewRepresentable: NSViewRepresentable {
+    let controller: PDFController
+    func makeNSView(context: Context) -> PDFView { controller.view }
+    func updateNSView(_ nsView: PDFView, context: Context) {}
+}
+
+// MARK: - File
+
+struct FileEmbed: View {
+    @ObservedObject var model: EmbedModel
+    var body: some View {
+        if let a = model.attachment, model.services.store.resolve(a).url != nil {
+            HStack(spacing: 12) {
+                Image(nsImage: NSWorkspace.shared.icon(for: .init(a.contentType) ?? .data)).resizable().frame(width: 36, height: 36).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(a.filename).font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                    Text("\(ByteFormat.string(a.byteSize)) · \(UTType(a.contentType)?.localizedDescription ?? "File")\(a.storage == .linked ? " · Linked" : "")")
+                        .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
+                }
+                Spacer()
+                if a.category == .other { Button("Show in Finder") { model.services.reveal(a) } } else { Button("Open") { model.services.openExternally(a) } }
+                EmbedMoreButton(model: model)
+            }
+            .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
+            .padding(.bottom, 6)
+            .onTapGesture { model.select() }
+            .accessibilityElement(children: .contain).accessibilityLabel("File \(a.filename), \(ByteFormat.string(a.byteSize))")
+        } else {
+            MissingFileView(model: model).padding(.bottom, 6)
+        }
+    }
+}
+
+import UniformTypeIdentifiers
+
+// MARK: - Link card
+
+struct LinkEmbed: View {
+    @ObservedObject var model: EmbedModel
+    @State private var fetching = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "link").font(.system(size: 18)).foregroundStyle(Theme.accent).frame(width: 30)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.block.linkTitle.isEmpty ? (URL(string: model.block.url)?.host ?? model.block.url) : model.block.linkTitle)
+                    .font(.system(size: 13.5, weight: .medium)).lineLimit(1)
+                if !model.block.linkSummary.isEmpty { Text(model.block.linkSummary).font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).lineLimit(1) }
+                Text(model.block.url).font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer()
+            if fetching { ProgressView().controlSize(.small) }
+            else if model.block.linkTitle.isEmpty {
+                Button("Get Title") { fetch() }.help("Contacts \(URL(string: model.block.url)?.host ?? "the website") once to read the page title. Nothing is fetched unless you ask.")
+            }
+            Button("Open") { if let url = URL(string: model.block.url), Validation.safeLink(model.block.url) != nil { NSWorkspace.shared.open(url) } }
+            EmbedMoreButton(model: model)
+        }
+        .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
+        .padding(.bottom, 6)
+        .accessibilityElement(children: .contain).accessibilityLabel("Link to \(model.block.url)")
+    }
+
+    private func fetch() {
+        guard let url = URL(string: model.block.url) else { return }
+        fetching = true
+        Task {
+            let meta = await LinkMetadataFetcher.fetch(url)
+            fetching = false
+            if let meta { model.update("Get Link Title") { $0.linkTitle = meta.title; $0.linkSummary = meta.summary } }
+            else { model.services.notice("The page title could not be read. You may be offline, or the site did not respond.") }
+        }
+    }
+}
+
+/// Explicit, user-initiated fetch of a page's title and description. Bounded, http(s) only, no cookies, nothing executed.
+enum LinkMetadataFetcher {
+    static func fetch(_ url: URL) async -> (title: String, summary: String)? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        var request = URLRequest(url: url)
+        request.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
+        guard let (data, response) = try? await URLSession(configuration: config).data(for: request),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+        return parse(String(decoding: data.prefix(262_144), as: UTF8.self))
+    }
+
+    static func parse(_ html: String) -> (title: String, summary: String)? {
+        func first(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
+                  let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)), match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: html) else { return nil }
+            return decode(String(html[range]))
+        }
+        let title = first("<title[^>]*>(.*?)</title>") ?? first("<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"'](.*?)[\"']")
+        let summary = first("<meta[^>]+name=[\"']description[\"'][^>]+content=[\"'](.*?)[\"']") ?? first("<meta[^>]+property=[\"']og:description[\"'][^>]+content=[\"'](.*?)[\"']")
+        guard let title, !title.isEmpty else { return nil }
+        return (String(title.prefix(200)), String((summary ?? "").prefix(300)))
+    }
+
+    private static func decode(_ s: String) -> String {
+        var out = s.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        for (entity, value) in ["&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'", "&nbsp;": " "] { out = out.replacingOccurrences(of: entity, with: value) }
+        return out.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+// MARK: - Table
+
+struct TableEmbed: View {
+    @ObservedObject var model: EmbedModel
+
+    var body: some View {
+        let table = model.block.table.isEmpty ? [[""]] : model.block.table
+        let columns = table.map(\.count).max() ?? 1
+        VStack(alignment: .leading, spacing: 6) {
+            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+                ForEach(table.indices, id: \.self) { r in
+                    GridRow {
+                        ForEach(0..<columns, id: \.self) { c in
+                            TableCell(text: c < table[r].count ? table[r][c] : "", isHeader: r == 0, label: "Row \(r + 1), column \(c + 1)") { new in
+                                model.update("Edit Table") { block in
+                                    var t = block.table.isEmpty ? [[""]] : block.table
+                                    while t[r].count <= c { t[r].append("") }
+                                    t[r][c] = new
+                                    block.table = t
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .overlay(Rectangle().strokeBorder(Theme.separator))
+            HStack(spacing: 12) {
+                Button { model.update("Add Row") { $0.table.append(Array(repeating: "", count: columns)) } } label: { Label("Row", systemImage: "plus") }
+                Button { model.update("Add Column") { b in b.table = (b.table.isEmpty ? [[""]] : b.table).map { $0 + [""] } } } label: { Label("Column", systemImage: "plus") }
+                Menu {
+                    Button("Remove Last Row") { model.update("Remove Row") { if $0.table.count > 1 { $0.table.removeLast() } } }.disabled(table.count <= 1)
+                    Button("Remove Last Column") { model.update("Remove Column") { b in if columns > 1 { b.table = b.table.map { Array($0.dropLast()) } } } }.disabled(columns <= 1)
+                    Divider()
+                    Button("Remove Table", role: .destructive) { model.remove() }
+                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Table options")
+                Spacer()
+            }
+            .buttonStyle(.borderless).font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).frame(height: 22)
+        }
+        .padding(.bottom, 6)
+    }
+}
+
+struct TableCell: View {
+    let text: String
+    let isHeader: Bool
+    let label: String
+    let commit: (String) -> Void
+    @State private var value = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("", text: $value)
+            .textFieldStyle(.plain).font(.system(size: 13, weight: isHeader ? .semibold : .regular))
+            .padding(.horizontal, 8).frame(height: 30)
+            .background(isHeader ? Theme.codeBackground : Theme.card)
+            .overlay(Rectangle().strokeBorder(Theme.separator, lineWidth: 0.5))
+            .focused($focused)
+            .onAppear { value = text }
+            .onChange(of: text) { _, new in if new != value { value = new } }
+            .onChange(of: focused) { _, isFocused in if !isFocused, value != text { commit(value) } }
+            .onSubmit { if value != text { commit(value) } }
+            .accessibilityLabel(label)
+    }
+}
+
+// MARK: - Code
+
+struct CodeEmbed: View {
+    @ObservedObject var model: EmbedModel
+    @State private var code = ""
+    @State private var language = ""
+    @State private var copied = false
+    @State private var pending: DispatchWorkItem?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                TextField("Language", text: $language)
+                    .textFieldStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.secondaryInk).frame(width: 120)
+                    .onSubmit { model.update("Edit Language") { $0.language = language } }
+                    .accessibilityLabel("Code language")
+                Spacer()
+                Button {
+                    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(code, forType: .string)
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc").font(.system(size: 11.5)) }
+                    .buttonStyle(.borderless)
+                EmbedMoreButton(model: model)
+            }
+            .padding(.horizontal, 10).frame(height: 30)
+            TextEditor(text: $code)
+                .font(.system(size: 13, design: .monospaced)).scrollContentBackground(.hidden).scrollDisabled(true)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 6).padding(.bottom, 6)
+                .accessibilityLabel("Code")
+                .onChange(of: code) { _, new in
+                    guard new != model.block.code else { return }
+                    pending?.cancel()
+                    let work = DispatchWorkItem { model.update("Edit Code") { $0.code = new } }
+                    pending = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                }
+        }
+        .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.codeBackground))
+        .padding(.bottom, 6)
+        .onAppear { code = model.block.code; language = model.block.language }
+        .onChange(of: model.block.code) { _, new in if new != code { code = new } }
+        .onChange(of: model.block.language) { _, new in if new != language { language = new } }
+        .onDisappear { pending?.perform(); pending = nil }
+    }
+}

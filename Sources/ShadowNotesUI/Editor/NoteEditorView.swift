@@ -1,0 +1,722 @@
+import SwiftUI
+import AppKit
+import ShadowNotesCore
+import ShadowNotesStorage
+import ShadowNotesMedia
+import ShadowNotesAgentService
+
+/// The note workspace: a formatting bar above a single scrolling page of title, details and body.
+public struct NoteEditorView: View {
+    @EnvironmentObject private var services: AppServices
+    private let noteID: UUID
+    public init(noteID: UUID) { self.noteID = noteID }
+    public var body: some View {
+        NoteEditorContent(model: NoteEditorModel(noteID: noteID, services: services)).id(noteID)
+    }
+}
+
+private struct NoteEditorContent: View {
+    @StateObject private var model: NoteEditorModel
+    @EnvironmentObject private var services: AppServices
+    init(model: @autoclosure @escaping () -> NoteEditorModel) { _model = StateObject(wrappedValue: model()) }
+
+    var body: some View {
+        Group {
+            if model.missing {
+                EmptyStateView(symbol: "doc.questionmark", title: "This note is no longer here", message: "It may have been deleted permanently.")
+            } else {
+                VStack(spacing: 0) {
+                    FormatBar(model: model)
+                    Divider().overlay(Theme.separator)
+                    if model.item?.trashedAt != nil {
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                            Text("This note is in the Trash. Restore it to edit.")
+                            Spacer()
+                            Button("Restore") { services.store.restoreItems([model.noteID]) }
+                        }
+                        .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
+                        .padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
+                    }
+                    if case .failed(let message) = model.saveState {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+                            Text("Your latest changes aren’t saved yet: \(message)").lineLimit(2)
+                            Spacer()
+                            Button("Try Again") { model.flush() }
+                        }
+                        .font(.system(size: 12.5)).padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
+                        .accessibilityElement(children: .combine)
+                    }
+                    EditorScrollView(model: model)
+                }
+            }
+        }
+        .background(Theme.paper)
+        .onDisappear { model.flush() }
+        .onChange(of: model.item?.trashedAt) { _, trashed in model.textView.isEditable = trashed == nil }
+        .onAppear { model.textView.isEditable = model.item?.trashedAt == nil }
+        .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
+            guard let command = note.userInfo?["command"] as? String, model.textView.window?.isKeyWindow == true else { return }
+            model.run(command)
+        }
+    }
+}
+
+public extension Notification.Name {
+    /// userInfo["command"]: an `EditorCommand` raw value, handled by the editor in the key window.
+    static let editorCommand = Notification.Name("ShadowNotesEditorCommand")
+}
+
+public enum EditorCommand: String {
+    case attach, table, code, divider, exportPDF, exportMarkdown, exportText, print, find, focusTitle, link
+    public static func post(raw: String) { NotificationCenter.default.post(name: .editorCommand, object: nil, userInfo: ["command": raw]) }
+    public static func setKind(_ kind: BlockKind) { post(raw: "kind:" + kind.rawValue) }
+    public func post() { NotificationCenter.default.post(name: .editorCommand, object: nil, userInfo: ["command": rawValue]) }
+}
+
+extension NoteEditorModel {
+    func run(_ raw: String) {
+        if raw.hasPrefix("kind:"), let kind = BlockKind(rawValue: String(raw.dropFirst(5))) { textView.setKind(kind); focusBody(); return }
+        if raw == "indent" { textView.changeIndent(by: 1); return }
+        if raw == "outdent" { textView.changeIndent(by: -1); return }
+        guard let command = EditorCommand(rawValue: raw) else { return }
+        switch command {
+        case .attach: attachFiles()
+        case .table: insertTable()
+        case .code: insertCode()
+        case .divider: insertDivider()
+        case .exportPDF: NoteExporter.exportPDF(self)
+        case .exportMarkdown: NoteExporter.exportText(self, format: .markdown)
+        case .exportText: NoteExporter.exportText(self, format: .plainText)
+        case .print: NoteExporter.print(self)
+        case .find:
+            focusBody()
+            let item = NSMenuItem(); item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+            textView.performFindPanelAction(item)
+        case .focusTitle, .link: break
+        }
+    }
+}
+
+// MARK: - Scroll view
+
+private struct EditorScrollView: NSViewRepresentable {
+    @ObservedObject var model: NoteEditorModel
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.autohidesScrollers = true
+        scroll.isFindBarVisible = false
+        let textView = model.textView
+        textView.frame = NSRect(origin: .zero, size: scroll.contentSize)
+        scroll.documentView = textView
+        let header = NSHostingView(rootView: NoteHeaderView(model: model))
+        header.sizingOptions = []
+        textView.headerView = header
+        textView.setHeaderContentHeight(96)
+        return scroll
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {}
+}
+
+// MARK: - Header (title, details, tags)
+
+private struct HeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+struct NoteHeaderView: View {
+    @ObservedObject var model: NoteEditorModel
+    @State private var newTag = ""
+    @State private var addingTag = false
+    @FocusState private var tagFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField("Untitled", text: $model.title, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Theme.titleFont)
+                .foregroundStyle(Theme.ink)
+                .lineLimit(1...4)
+                .onSubmit { model.focusBody() }
+                .disabled(model.item?.trashedAt != nil)
+                .accessibilityLabel("Note title")
+            HStack(spacing: 6) {
+                if let item = model.item {
+                    Text(item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
+                    if let name = notebookName(item) { Text("·"); Label(name, systemImage: "book.closed").labelStyle(.titleAndIcon) }
+                    if item.provenance != .human {
+                        Text("·")
+                        Label(item.sourceName.map { "From \($0)" } ?? "From an agent", systemImage: "sparkles")
+                            .help("This note was created from an agent suggestion you accepted.")
+                    }
+                }
+            }
+            .font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk).lineLimit(1)
+            tags
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(GeometryReader { Color.clear.preference(key: HeaderHeightKey.self, value: $0.size.height) })
+        .onPreferenceChange(HeaderHeightKey.self) { height in model.textView.setHeaderContentHeight(height) }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func notebookName(_ item: ItemSummary) -> String? {
+        guard let id = item.notebookID else { return "Inbox" }
+        return model.services.store.notebook(id)?.name
+    }
+
+    private var tags: some View {
+        let current = model.item?.tags ?? []
+        return FlowRow(spacing: 6) {
+            ForEach(current, id: \.self) { tag in
+                HStack(spacing: 3) {
+                    Text("#\(tag)")
+                    Button { model.setTags(current.filter { $0 != tag }) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                        .buttonStyle(.plain).accessibilityLabel("Remove tag \(tag)")
+                }
+                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Capsule().fill(Theme.selection))
+            }
+            if addingTag {
+                TextField("tag", text: $newTag)
+                    .textFieldStyle(.plain).font(.system(size: 11.5)).frame(width: 90)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Capsule().stroke(Theme.separator))
+                    .focused($tagFocused)
+                    .onSubmit { commitTag() }
+                    .onExitCommand { addingTag = false; newTag = "" }
+                    .onChange(of: tagFocused) { _, focused in if !focused { commitTag() } }
+            } else {
+                Button { addingTag = true; DispatchQueue.main.async { tagFocused = true } } label: {
+                    Label("Add tag", systemImage: "plus").font(.system(size: 11.5))
+                }
+                .buttonStyle(.plain).foregroundStyle(Theme.tertiaryInk)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+            }
+        }
+    }
+
+    private func commitTag() {
+        let parts = newTag.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
+        if !parts.isEmpty { model.setTags((model.item?.tags ?? []) + parts) }
+        newTag = ""; addingTag = false
+    }
+}
+
+/// A simple wrapping row for chips.
+struct FlowRow: Layout {
+    var spacing: CGFloat = 6
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = arrange(width: proposal.width ?? 600, subviews: subviews)
+        return CGSize(width: proposal.width ?? rows.width, height: rows.height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let result = arrange(width: bounds.width, subviews: subviews)
+        for (i, point) in result.points.enumerated() {
+            subviews[i].place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+        }
+    }
+    private func arrange(width: CGFloat, subviews: Subviews) -> (points: [CGPoint], width: CGFloat, height: CGFloat) {
+        var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxX: CGFloat = 0
+        var points: [CGPoint] = []
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+            maxX = max(maxX, x - spacing)
+        }
+        return (points, maxX, y + rowHeight)
+    }
+}
+
+// MARK: - Format bar
+
+private struct FormatBar: View {
+    @ObservedObject var model: NoteEditorModel
+    @EnvironmentObject private var services: AppServices
+    @StateObject private var recorder = VoiceRecorder()
+    @State private var showLink = false
+    @State private var linkText = ""
+    @State private var showInfo = false
+    @State private var showSend = false
+    @State private var showRecorder = false
+
+    private var tv: NoteTextView { model.textView }
+    private var currentKind: BlockKind { _ = model.selectionTick; return tv.paragraphInfo(at: tv.selectedRange().location).kind }
+
+    private static let styles: [(BlockKind, String, String)] = [
+        (.paragraph, "Text", "text.alignleft"), (.heading1, "Heading 1", "textformat.size.larger"), (.heading2, "Heading 2", "textformat.size"),
+        (.heading3, "Heading 3", "textformat.size.smaller"), (.bullet, "Bulleted List", "list.bullet"), (.numbered, "Numbered List", "list.number"),
+        (.task, "Checklist", "checklist"), (.quote, "Quote", "text.quote"),
+    ]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Menu {
+                ForEach(Self.styles, id: \.0) { kind, name, symbol in
+                    Button { tv.setKind(kind); model.focusBody() } label: { Label(name, systemImage: symbol) }
+                }
+            } label: {
+                Text(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text").font(.system(size: 12.5)).frame(width: 96, alignment: .leading)
+            }
+            .menuStyle(.borderlessButton).fixedSize().help("Paragraph style").accessibilityLabel("Paragraph style")
+
+            sep
+            inline(.snBold, "bold", "Bold (⌘B)", "Bold")
+            inline(.snItalic, "italic", "Italic (⌘I)", "Italic")
+            inline(.snUnderline, "underline", "Underline (⌘U)", "Underline")
+            inline(.snStrike, "strikethrough", "Strikethrough", "Strikethrough")
+            inline(.snHighlight, "highlighter", "Highlight (⇧⌘H)", "Highlight")
+            inline(.snCode, "chevron.left.forwardslash.chevron.right", "Inline code", "Code")
+            BarButton(symbol: "link", help: "Add or edit link (⌘K)", active: { _ = model.selectionTick; return tv.currentLink() != nil }()) {
+                linkText = tv.currentLink() ?? ""; showLink = true
+            }
+            .popover(isPresented: $showLink, arrowEdge: .bottom) { linkPopover }
+
+            sep
+            BarButton(symbol: "paperclip", help: "Add files, images, audio, video or PDFs") { model.attachFiles() }
+            BarButton(symbol: "tablecells", help: "Insert table") { model.insertTable() }
+            BarButton(symbol: "curlybraces", help: "Insert code block") { model.insertCode() }
+            BarButton(symbol: "minus", help: "Insert divider") { model.insertDivider() }
+            BarButton(symbol: recorder.isRecording ? "record.circle.fill" : "mic", help: "Record a voice memo", tint: recorder.isRecording ? Theme.danger : nil) { showRecorder = true }
+                .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
+
+            Spacer(minLength: 8)
+            SaveStatusView(state: model.saveState)
+            BarButton(symbol: "sparkles", help: "Send to an agent…") { model.flush(); showSend = true }
+                .sheet(isPresented: $showSend) {
+                    SendToAgentSheet(title: model.title, itemID: model.noteID, kind: .note, content: { model.selectedPlainText() })
+                }
+            BarButton(symbol: "info.circle", help: "Details, backlinks and history") { showInfo = true }
+                .popover(isPresented: $showInfo, arrowEdge: .bottom) { NoteInfoView(model: model) }
+            Menu {
+                Button("Export as PDF…") { NoteExporter.exportPDF(model) }
+                Button("Export as Markdown…") { NoteExporter.exportText(model, format: .markdown) }
+                Button("Export as Plain Text…") { NoteExporter.exportText(model, format: .plainText) }
+                Divider()
+                Button("Print…") { NoteExporter.print(model) }
+            } label: { Image(systemName: "square.and.arrow.up").font(.system(size: 13)) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28)
+            .help("Export or print this note").accessibilityLabel("Export")
+        }
+        .padding(.horizontal, 12).frame(height: 38)
+        .background(Theme.paper)
+        .disabled(model.item?.trashedAt != nil)
+        .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
+            guard note.userInfo?["command"] as? String == EditorCommand.link.rawValue, tv.window?.isKeyWindow == true else { return }
+            linkText = tv.currentLink() ?? ""; showLink = true
+        }
+    }
+
+    private var sep: some View { Rectangle().fill(Theme.separator).frame(width: 1, height: 16).padding(.horizontal, 5) }
+
+    private func inline(_ key: NSAttributedString.Key, _ symbol: String, _ help: String, _ name: String) -> some View {
+        BarButton(symbol: symbol, help: help, active: { _ = model.selectionTick; return tv.isInlineActive(key) }()) {
+            tv.toggleInline(key, actionName: name); model.selectionTick &+= 1; model.focusBody()
+        }
+    }
+
+    private var linkPopover: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Link").font(.headline)
+            TextField("https://example.com", text: $linkText).textFieldStyle(.roundedBorder).frame(width: 300)
+                .onSubmit { applyLink() }
+            HStack {
+                if tv.currentLink() != nil { Button("Remove Link") { tv.setLink(nil); showLink = false } }
+                Spacer()
+                Button("Add as Card") { model.insertLinkCard(normalized(linkText)); showLink = false }
+                    .help("Insert a link card. Nothing is fetched until you ask.")
+                    .disabled(linkText.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("Apply") { applyLink() }.keyboardShortcut(.defaultAction)
+                    .disabled(linkText.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(14)
+    }
+
+    private func normalized(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.contains(":") ? t : "https://" + t
+    }
+
+    private func applyLink() {
+        guard let safe = Validation.safeLink(normalized(linkText)) else { services.notice("That doesn’t look like a web address."); return }
+        tv.setLink(safe, text: tv.selectedRange().length == 0 && tv.currentLink() == nil ? safe : nil)
+        showLink = false
+        model.focusBody()
+    }
+
+    private var recorderPopover: some View {
+        VStack(spacing: 12) {
+            if recorder.denied {
+                Image(systemName: "mic.slash").font(.system(size: 24)).foregroundStyle(Theme.secondaryInk)
+                Text("ShadowNotes can’t use the microphone.").font(.headline)
+                Text("Allow it in System Settings › Privacy & Security › Microphone, then try again.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).multilineTextAlignment(.center)
+                Button("Open System Settings") {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) }
+                }
+            } else if recorder.isRecording {
+                HStack(spacing: 8) {
+                    Circle().fill(Theme.danger).frame(width: 10, height: 10)
+                    Text("Recording  \(ByteFormat.duration(recorder.elapsed))").font(.system(size: 14, weight: .medium).monospacedDigit())
+                }
+                .accessibilityElement(children: .combine)
+                HStack {
+                    Button("Cancel") { recorder.cancel(); showRecorder = false }
+                    Button("Stop & Add") { finishRecording() }.keyboardShortcut(.defaultAction)
+                }
+            } else {
+                Text("Voice Memo").font(.headline)
+                Text("The recording is saved inside this note. The microphone is only used while you record.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).multilineTextAlignment(.center)
+                Button { recorder.start() } label: { Label("Start Recording", systemImage: "record.circle") }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16).frame(width: 280)
+    }
+
+    private func finishRecording() {
+        showRecorder = false
+        guard let url = recorder.stop() else { services.notice("Nothing was recorded."); return }
+        let anchor = tv.selectedRange().location
+        Task { @MainActor in
+            let attachments = await services.importFiles([url], mode: .copy)
+            try? FileManager.default.removeItem(at: url)
+            let blocks = attachments.map { ContentBlock(kind: .audio, attachmentID: $0.id) }
+            tv.insertBlocks(blocks, at: min(anchor, tv.textStorage?.length ?? 0), actionName: "Add Voice Memo")
+        }
+    }
+}
+
+struct BarButton: View {
+    var symbol: String
+    var help: String
+    var active = false
+    var tint: Color?
+    var action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: active ? .bold : .regular))
+                .foregroundStyle(tint ?? (active ? Theme.accent : Theme.secondaryInk))
+                .frame(width: 28, height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(active ? Theme.selection : (hovering ? Theme.separator.opacity(0.6) : .clear)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+struct SaveStatusView: View {
+    var state: SaveState
+    var body: some View {
+        Group {
+            switch state {
+            case .saved: Label("Saved", systemImage: "checkmark")
+            case .editing: Label("Editing", systemImage: "pencil")
+            case .saving: Label("Saving…", systemImage: "arrow.triangle.2.circlepath")
+            case .failed: Label("Not saved", systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
+            }
+        }
+        .font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk).labelStyle(.titleAndIcon)
+        .padding(.trailing, 6)
+        .accessibilityLabel("Save status")
+    }
+}
+
+// MARK: - Info popover
+
+private struct NoteInfoView: View {
+    @ObservedObject var model: NoteEditorModel
+    @EnvironmentObject private var services: AppServices
+    @State private var revisions: [RevisionInfo] = []
+    @State private var backlinks: [ItemSummary] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let item = model.item {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
+                    row("Words", "\(model.wordCount)")
+                    row("Created", item.createdAt.formatted(date: .abbreviated, time: .shortened))
+                    row("Edited", item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
+                }
+            }
+            Divider()
+            Text("Linked from").sectionLabelStyle()
+            if backlinks.isEmpty { Text("No other notes link here yet.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk) }
+            ForEach(backlinks) { link in
+                Button { model.flush(); services.openItem(link.id) } label: {
+                    Label(link.displayTitle, systemImage: link.kind == .board ? "rectangle.connected.to.line.below" : "doc.text").lineLimit(1)
+                }.buttonStyle(.link)
+            }
+            Divider()
+            Text("Earlier versions").sectionLabelStyle()
+            if revisions.isEmpty { Text("Versions appear here as you edit.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(revisions) { rev in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(rev.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 12))
+                                Text(rev.reason).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
+                            }
+                            Spacer()
+                            Button("Restore") { restore(rev) }.controlSize(.small)
+                                .help("Replace the note with this version. The current text is kept as a version too.")
+                        }
+                    }
+                }
+            }.frame(maxHeight: 180)
+        }
+        .padding(16).frame(width: 300)
+        .onAppear { reload() }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow { Text(label).foregroundStyle(Theme.tertiaryInk); Text(value) }.font(.system(size: 12))
+    }
+    private func reload() {
+        revisions = services.store.revisions(of: model.noteID)
+        backlinks = services.store.backlinks(to: model.noteID)
+    }
+    private func restore(_ rev: RevisionInfo) {
+        model.flush()
+        do { _ = try services.store.restoreRevision(rev.id); reload() } catch { services.report(error) }
+    }
+}
+
+// MARK: - Send to agent
+
+/// Builds a context packet for an agent. The packet is only copied to the clipboard; nothing is sent anywhere by ShadowNotes.
+public struct SendToAgentSheet: View {
+    @EnvironmentObject private var services: AppServices
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let itemID: UUID?
+    let kind: ItemKind
+    let content: () -> String
+    @State private var action: ContextPacket.Action = .brainstorm
+    @State private var custom = ""
+    @State private var clientID: UUID?
+    @State private var text = ""
+
+    public init(title: String, itemID: UUID?, kind: ItemKind, content: @escaping () -> String) {
+        self.title = title; self.itemID = itemID; self.kind = kind; self.content = content
+    }
+
+    private var clients: [AgentClient] { services.store.agentClients() }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Send to an Agent").font(.system(size: 18, weight: .semibold, design: .serif))
+            Text("ShadowNotes prepares the text below and copies it. Paste it into your agent. Nothing leaves this Mac until you paste it.")
+                .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Picker("Ask it to", selection: $action) { ForEach(ContextPacket.Action.allCases) { Text($0.label).tag($0) } }.frame(maxWidth: 280)
+                Picker("For", selection: $clientID) {
+                    Text("Any assistant").tag(UUID?.none)
+                    ForEach(clients) { Text($0.name).tag(UUID?.some($0.id)) }
+                }.frame(maxWidth: 220)
+            }
+            TextField("Anything to add? (optional)", text: $custom).textFieldStyle(.roundedBorder)
+            ScrollView {
+                Text(text).font(.system(size: 11.5, design: .monospaced)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+            }
+            .frame(height: 220).background(RoundedRectangle(cornerRadius: 8).fill(Theme.codeBackground))
+            HStack {
+                Text("\(text.count) characters").font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk)
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Copy Packet") {
+                    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
+                    services.notice("Copied. Paste it into your agent.")
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20).frame(width: 560)
+        .onAppear { rebuild() }
+        .onChange(of: action) { _, _ in rebuild() }
+        .onChange(of: custom) { _, _ in rebuild() }
+        .onChange(of: clientID) { _, _ in rebuild() }
+    }
+
+    private func rebuild() {
+        let client = clients.first { $0.id == clientID }
+        let connected = client.map { $0.connectionState() == .connected || $0.connectionState() == .offline } ?? false
+        text = ContextPacket.build(title: title, itemID: itemID, itemKind: kind, action: action, customInstruction: custom,
+                                   content: content(), agentName: client?.name ?? "your assistant", connected: connected)
+    }
+}
+
+// MARK: - Export and print
+
+@MainActor
+enum NoteExporter {
+    static func exportText(_ model: NoteEditorModel, format: Store.TextExportFormat) {
+        model.flush()
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = format == .markdown ? "Choose a folder. The note is saved as Markdown with its attachments beside it." : "Choose a folder for the text file."
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        do {
+            let urls = try model.services.store.exportNotes([model.noteID], to: dir, format: format)
+            model.services.notice("Exported “\(model.item?.displayTitle ?? "note")”.", actionTitle: "Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [dir] : urls)
+            }
+        } catch { model.services.report(error) }
+    }
+
+    static func printView(_ model: NoteEditorModel) -> NSTextView {
+        let text = NotePrintRenderer.attributedString(title: model.title, blocks: model.textView.currentBlocks(), store: model.services.store)
+        let view = NSTextView(frame: NSRect(x: 0, y: 0, width: NotePrintRenderer.pageWidth, height: 100))
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.backgroundColor = .white
+        view.textStorage?.setAttributedString(text)
+        view.layoutManager?.ensureLayout(for: view.textContainer!)
+        view.sizeToFit()
+        return view
+    }
+
+    static func printInfo() -> NSPrintInfo {
+        let info = NSPrintInfo()
+        info.topMargin = 54; info.bottomMargin = 54; info.leftMargin = 54; info.rightMargin = 54
+        info.horizontalPagination = .fit
+        info.verticalPagination = .automatic
+        info.isVerticallyCentered = false
+        return info
+    }
+
+    static func exportPDF(_ model: NoteEditorModel) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = Validation.sanitizeFilename((model.item?.displayTitle ?? "Note") + ".pdf")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if writePDF(model, to: url) {
+            model.services.notice("Saved PDF.", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        } else { model.services.notice("The PDF couldn’t be saved there.") }
+    }
+
+    @discardableResult
+    static func writePDF(_ model: NoteEditorModel, to url: URL) -> Bool {
+        let info = printInfo()
+        info.jobDisposition = .save
+        info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
+        let op = NSPrintOperation(view: printView(model), printInfo: info)
+        op.showsPrintPanel = false; op.showsProgressPanel = false
+        return op.run()
+    }
+
+    static func print(_ model: NoteEditorModel) {
+        let op = NSPrintOperation(view: printView(model), printInfo: printInfo())
+        op.jobTitle = model.item?.displayTitle ?? "Note"
+        if let window = model.textView.window { op.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil) } else { op.run() }
+    }
+}
+
+/// Builds a print-oriented version of a note: fixed dark-on-white colors, explicit list markers, images inline, other media named.
+enum NotePrintRenderer {
+    static let pageWidth: CGFloat = 504   // US Letter minus 0.75" margins
+
+    static func attributedString(title: String, blocks: [ContentBlock], store: Store) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        let ink = NSColor.black, soft = NSColor(white: 0.35, alpha: 1)
+        func style(indent: CGFloat = 0, first: CGFloat? = nil, before: CGFloat = 0, after: CGFloat = 6) -> NSParagraphStyle {
+            let p = NSMutableParagraphStyle()
+            p.headIndent = indent; p.firstLineHeadIndent = first ?? indent
+            p.paragraphSpacingBefore = before; p.paragraphSpacing = after; p.lineHeightMultiple = 1.15
+            p.tabStops = [NSTextTab(textAlignment: .left, location: indent)]
+            return p
+        }
+        func add(_ s: String, font: NSFont, color: NSColor = ink, para: NSParagraphStyle) {
+            out.append(NSAttributedString(string: s + "\n", attributes: [.font: font, .foregroundColor: color, .paragraphStyle: para]))
+        }
+        func runs(_ block: ContentBlock, base: NSFont, para: NSParagraphStyle, prefix: String = "", color: NSColor = ink) {
+            let line = NSMutableAttributedString(string: prefix, attributes: [.font: base, .foregroundColor: color])
+            for run in block.runs {
+                var font = base
+                var traits: NSFontDescriptor.SymbolicTraits = []
+                if run.bold { traits.insert(.bold) }
+                if run.italic { traits.insert(.italic) }
+                if !traits.isEmpty { font = NSFont(descriptor: base.fontDescriptor.withSymbolicTraits(traits.union(base.fontDescriptor.symbolicTraits)), size: base.pointSize) ?? base }
+                if run.code { font = .monospacedSystemFont(ofSize: base.pointSize - 1, weight: .regular) }
+                var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+                if run.underline || run.link != nil { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+                if run.strike { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+                if run.highlight { attrs[.backgroundColor] = NSColor(red: 0.98, green: 0.90, blue: 0.63, alpha: 1) }
+                if let link = run.link, let url = URL(string: link), !link.hasPrefix(ItemLink.scheme) { attrs[.link] = url }
+                line.append(NSAttributedString(string: run.text, attributes: attrs))
+            }
+            line.append(NSAttributedString(string: "\n"))
+            line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
+            out.append(line)
+        }
+        let body = NSFont.systemFont(ofSize: 11.5)
+        let serif: (CGFloat) -> NSFont = { Theme.Font.serif($0) }
+        add(title.isEmpty ? "Untitled" : title, font: serif(24), para: style(after: 14))
+        var number = 0
+        for block in blocks {
+            if block.kind != .numbered { number = 0 }
+            let indent = CGFloat(block.indent) * 16
+            switch block.kind {
+            case .paragraph: runs(block, base: body, para: style())
+            case .heading1: runs(block, base: serif(19), para: style(before: 10))
+            case .heading2: runs(block, base: serif(16), para: style(before: 8))
+            case .heading3: runs(block, base: .boldSystemFont(ofSize: 12.5), para: style(before: 6))
+            case .bullet: runs(block, base: body, para: style(indent: indent + 16, first: indent, after: 3), prefix: "•\t")
+            case .numbered: number += 1; runs(block, base: body, para: style(indent: indent + 20, first: indent, after: 3), prefix: "\(number).\t")
+            case .task: runs(block, base: body, para: style(indent: indent + 18, first: indent, after: 3), prefix: block.checked ? "☑\t" : "☐\t")
+            case .quote: runs(block, base: body, para: style(indent: 16), color: soft)
+            case .divider: add("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯", font: body, color: NSColor(white: 0.7, alpha: 1), para: style())
+            case .code: add(block.code, font: .monospacedSystemFont(ofSize: 10, weight: .regular), para: style(indent: 10, before: 4, after: 8))
+            case .table:
+                for (i, row) in block.table.enumerated() {
+                    add(row.joined(separator: "   |   "), font: i == 0 ? .boldSystemFont(ofSize: 11) : .systemFont(ofSize: 11), para: style(after: 2))
+                }
+                add("", font: body, para: style(after: 2))
+            case .link:
+                add((block.linkTitle.isEmpty ? "" : block.linkTitle + " — ") + block.url, font: body, color: soft, para: style())
+            case .image, .video, .audio, .pdf, .file:
+                guard let a = block.attachmentID.flatMap({ store.attachment($0) }) else { continue }
+                if block.kind == .image, let url = store.resolve(a).url, let image = NSImage(contentsOf: url), image.size.width > 0 {
+                    let fraction = CGFloat(block.widthFraction)
+                    let width = min(pageWidth * max(0.2, min(1, fraction)), image.size.width)
+                    let size = NSSize(width: width, height: min(620, width * image.size.height / image.size.width))
+                    let attachment = NSTextAttachment()
+                    let scaled = NSImage(size: size, flipped: false) { rect in image.draw(in: rect); return true }
+                    attachment.image = scaled
+                    attachment.bounds = NSRect(origin: .zero, size: size)
+                    let s = NSMutableAttributedString(attachment: attachment)
+                    s.append(NSAttributedString(string: "\n"))
+                    s.addAttribute(.paragraphStyle, value: style(before: 4, after: 4), range: NSRange(location: 0, length: s.length))
+                    out.append(s)
+                } else {
+                    add("[\(block.kind.rawValue.capitalized): \(a.filename)]", font: body, color: soft, para: style())
+                }
+                if !block.caption.isEmpty { add(block.caption, font: .systemFont(ofSize: 10), color: soft, para: style(after: 8)) }
+            }
+        }
+        return out
+    }
+}

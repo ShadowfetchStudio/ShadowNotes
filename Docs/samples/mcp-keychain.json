@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "shadownotes": {
+      "command": "/Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent",
+      "args": ["mcp", "--keychain", "PASTE_THE_KEYCHAIN_ACCOUNT_SHOWN_IN_SETTINGS"]
+    }
+  }
+}

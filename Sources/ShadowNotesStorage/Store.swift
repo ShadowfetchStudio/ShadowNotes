@@ -290,6 +290,7 @@ public final class Store: @unchecked Sendable {
     public struct Counts: Equatable, Sendable {
         public var inbox = 0, trash = 0, favorites = 0
         public var perNotebook: [UUID: Int] = [:]
+        public init() {}
     }
 
     public func counts() -> Counts {

@@ -1,0 +1,221 @@
+import Foundation
+import AppKit
+import AVFoundation
+import PDFKit
+import Vision
+import ImageIO
+import UniformTypeIdentifiers
+import ShadowNotesCore
+import ShadowNotesStorage
+
+/// Reads basic facts about a media file (pixel size, duration, playability) without loading it whole.
+public enum MediaInspector {
+    public struct Info: Sendable {
+        public var pixelWidth: Int?
+        public var pixelHeight: Int?
+        public var duration: Double?
+        /// False when AVFoundation cannot decode the file on this Mac (unsupported codec or damaged file).
+        public var isPlayable: Bool = true
+        public var hasCaptions: Bool = false
+    }
+
+    public static func inspect(url: URL, category: MediaCategory) async -> Info {
+        var info = Info()
+        switch category {
+        case .image:
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                var w = props[kCGImagePropertyPixelWidth] as? Int, h = props[kCGImagePropertyPixelHeight] as? Int
+                if let orientation = props[kCGImagePropertyOrientation] as? Int, orientation >= 5 { swap(&w, &h) }
+                info.pixelWidth = w; info.pixelHeight = h
+            } else { info.isPlayable = false }
+        case .video, .audio:
+            let asset = AVURLAsset(url: url)
+            info.isPlayable = (try? await asset.load(.isPlayable)) ?? false
+            if let d = try? await asset.load(.duration), d.isNumeric { info.duration = d.seconds }
+            if category == .video, let track = try? await asset.loadTracks(withMediaType: .video).first,
+               let size = try? await track.load(.naturalSize), let transform = try? await track.load(.preferredTransform) {
+                let r = CGRect(origin: .zero, size: size).applying(transform)
+                info.pixelWidth = Int(abs(r.width)); info.pixelHeight = Int(abs(r.height))
+            }
+            if let group = try? await asset.loadMediaSelectionGroup(for: .legible) { info.hasCaptions = !group.options.isEmpty }
+        case .pdf:
+            if let doc = PDFDocument(url: url), let page = doc.page(at: 0) {
+                let b = page.bounds(for: .mediaBox)
+                info.pixelWidth = Int(b.width); info.pixelHeight = Int(b.height)
+            }
+        default: break
+        }
+        return info
+    }
+}
+
+/// Generates and caches bounded thumbnails. The cache is rebuildable and lives outside the authoritative data.
+public final class ThumbnailService: @unchecked Sendable {
+    private let store: Store
+    private let memory = NSCache<NSString, NSImage>()
+    private let queue = DispatchQueue(label: "shadownotes.thumbnails", qos: .utility, attributes: .concurrent)
+
+    public init(store: Store) {
+        self.store = store
+        memory.countLimit = 400
+        memory.totalCostLimit = 96 * 1024 * 1024
+    }
+
+    private func cacheURL(_ id: UUID, _ size: Int) -> URL {
+        store.paths.thumbnails.appendingPathComponent("\(id.uuidString)-\(size).jpg")
+    }
+
+    public func cached(_ id: UUID, maxPixel: Int) -> NSImage? { memory.object(forKey: "\(id.uuidString)-\(maxPixel)" as NSString) }
+
+    /// Returns a thumbnail no larger than `maxPixel` on its longest side, or nil when none can be made.
+    public func thumbnail(for attachment: Attachment, maxPixel: Int = 640) async -> NSImage? {
+        let key = "\(attachment.id.uuidString)-\(maxPixel)" as NSString
+        if let hit = memory.object(forKey: key) { return hit }
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let disk = cacheURL(attachment.id, maxPixel)
+                if let image = NSImage(contentsOf: disk) {
+                    memory.setObject(image, forKey: key, cost: maxPixel * maxPixel * 4)
+                    continuation.resume(returning: image); return
+                }
+                guard let url = store.resolve(attachment).url, let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel) else {
+                    continuation.resume(returning: nil); return
+                }
+                let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                memory.setObject(image, forKey: key, cost: cg.width * cg.height * 4)
+                if let dest = CGImageDestinationCreateWithURL(disk as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+                    CGImageDestinationFinalize(dest)
+                }
+                continuation.resume(returning: image)
+            }
+        }
+    }
+
+    static func render(url: URL, category: MediaCategory, maxPixel: Int) -> CGImage? {
+        switch category {
+        case .image:
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                            kCGImageSourceThumbnailMaxPixelSize: maxPixel, kCGImageSourceShouldCacheImmediately: true]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        case .video:
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+            let semaphore = DispatchSemaphore(value: 0)
+            var result: CGImage?
+            generator.generateCGImageAsynchronously(for: CMTime(seconds: 0.5, preferredTimescale: 600)) { image, _, _ in
+                result = image
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 10)
+            return result
+        case .pdf:
+            guard let page = PDFDocument(url: url)?.page(at: 0) else { return nil }
+            let image = page.thumbnail(of: CGSize(width: maxPixel, height: maxPixel), for: .mediaBox)
+            return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        default:
+            return nil
+        }
+    }
+
+    public func purgeMemory() { memory.removeAllObjects() }
+}
+
+/// On-device text extraction: PDF text via PDFKit, image text via Apple Vision, plain text files directly.
+/// Nothing here uses the network. Audio/video transcription is not performed by this release.
+public enum TextExtractor {
+    public static let maxCharacters = 400_000
+
+    public static func extract(url: URL, category: MediaCategory) -> (text: String?, status: TextExtractionStatus) {
+        switch category {
+        case .pdf:
+            guard let doc = PDFDocument(url: url) else { return (nil, .failed) }
+            if doc.isLocked { return (nil, .unsupported) }
+            var out = ""
+            for i in 0..<min(doc.pageCount, 2_000) {
+                autoreleasepool { if let s = doc.page(at: i)?.string { out += s + "\n" } }
+                if out.count >= maxCharacters { break }
+            }
+            return (String(out.prefix(maxCharacters)), .done)
+        case .text:
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return (nil, .failed) }
+            defer { try? handle.close() }
+            let data = (try? handle.read(upToCount: 2 * 1024 * 1024)) ?? Data()
+            return (String(decoding: data, as: UTF8.self).prefix(maxCharacters).description, .done)
+        case .image:
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return (nil, .failed) }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3_000]
+            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return (nil, .failed) }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+            do {
+                try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                return (lines.joined(separator: "\n"), .done)
+            } catch { return (nil, .failed) }
+        default:
+            return (nil, .unsupported)
+        }
+    }
+}
+
+/// Background worker that fills in attachment metadata and searchable text. Cancellable; never blocks the UI.
+public final class MediaIndexer: @unchecked Sendable {
+    public struct Progress: Sendable { public var remaining: Int; public var isRunning: Bool }
+
+    private let store: Store
+    private var task: Task<Void, Never>?
+    private let lock = NSLock()
+    public var onProgress: (@Sendable (Progress) -> Void)?
+    /// When false, images are not OCR'd (the user can turn text recognition off in Settings → Privacy).
+    public var recognizesTextInImages = true
+
+    public init(store: Store) { self.store = store }
+
+    public var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return task != nil }
+
+    public func kick() {
+        lock.lock(); defer { lock.unlock() }
+        guard task == nil else { return }
+        task = Task.detached(priority: .utility) { [weak self] in
+            await self?.run()
+            self?.finish()
+        }
+    }
+
+    public func cancel() { lock.lock(); task?.cancel(); task = nil; lock.unlock() }
+
+    private func finish() { lock.lock(); task = nil; lock.unlock(); onProgress?(Progress(remaining: 0, isRunning: false)) }
+
+    private func run() async {
+        while !Task.isCancelled {
+            let batch = store.attachmentsNeedingText(limit: 20)
+            if batch.isEmpty { return }
+            for a in batch {
+                if Task.isCancelled { return }
+                onProgress?(Progress(remaining: store.attachmentsNeedingText(limit: 500).count, isRunning: true))
+                guard let url = store.resolve(a).url else { store.setExtractedText(nil, status: .failed, for: a.id); continue }
+                if a.pixelWidth == nil, a.category == .image || a.category == .pdf {
+                    let info = await MediaInspector.inspect(url: url, category: a.category)
+                    store.updateAttachmentMetadata(a.id, pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight, duration: info.duration)
+                }
+                if a.category == .image && !recognizesTextInImages { store.setExtractedText(nil, status: .unsupported, for: a.id); continue }
+                let result = TextExtractor.extract(url: url, category: a.category)
+                store.setExtractedText(result.text, status: result.status, for: a.id)
+            }
+        }
+    }
+}
+
+public enum ByteFormat {
+    public static func string(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+    public static func duration(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "–:––" }
+        let s = Int(seconds.rounded())
+        return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+    }
+}

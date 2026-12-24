@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "shadownotes": {
+      "command": "/Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent",
+      "args": ["mcp"],
+      "env": { "SHADOWNOTES_TOKEN": "sn1_PASTE_YOUR_TOKEN_HERE" }
+    }
+  }
+}

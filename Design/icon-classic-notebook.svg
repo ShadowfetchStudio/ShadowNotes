@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ShadowNotes "Classic Notebook" app icon — editable vector source.
+     100 × 100 design units. The body (5…95) maps to the 824 px macOS icon body on a 1024 px canvas;
+     Scripts/render-icon.swift draws the same geometry and adds the transparent margin. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#24272e"/>
+      <stop offset="0.5" stop-color="#1e2026"/>
+      <stop offset="1" stop-color="#181a1f"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="0.39" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Graphite body with muted gold inner border -->
+  <rect x="5" y="5" width="90" height="90" rx="20.2" fill="url(#body)"/>
+  <rect x="5" y="5" width="90" height="90" rx="20.2" fill="url(#sheen)"/>
+  <rect x="5.5" y="5.5" width="89" height="89" rx="19.7" fill="none" stroke="#605136" stroke-width="1"/>
+
+  <g fill="none" stroke="#e5bd76" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Upright notebook -->
+    <rect x="30" y="22" width="46" height="56" rx="6"/>
+    <!-- Three binding strokes -->
+    <path d="M24 36 H35 M24 50 H35 M24 64 H35"/>
+    <!-- Three handwritten marks -->
+    <path d="M41 38 H65 M41 50 H58 M41 62 H55"/>
+  </g>
+
+  <!-- Diagonal pencil, lower right: graphite halo, gold body, wood tip, lead, ferrule -->
+  <path d="M60.5 75.5 L69.53 71.42 L81.47 59.47 A3.5 3.5 0 0 0 76.53 54.53 L64.59 66.47 Z"
+        fill="none" stroke="#1e2026" stroke-width="3.6" stroke-linejoin="round"/>
+  <path d="M67.06 68.94 L81 55" fill="none" stroke="#e5bd76" stroke-width="7" stroke-linecap="round"/>
+  <path d="M60.5 75.5 L69.53 71.42 L64.59 66.47 Z" fill="#f3ddb0"/>
+  <path d="M67.06 68.94 L67.88 68.12" fill="none" stroke="#e5bd76" stroke-width="7"/>
+  <path d="M60.5 75.5 L63.65 74.14 L61.86 72.35 Z" fill="#8a6a34"/>
+  <path d="M76.9 59.1 L77.93 58.08" fill="none" stroke="#b8914f" stroke-width="7"/>
+</svg>
