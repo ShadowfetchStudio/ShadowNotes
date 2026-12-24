@@ -25,6 +25,18 @@ public final class AppEnvironment: ObservableObject {
             let services = AppServices(store: store)
             self.services = services
             failure = nil
+            do {
+                let recovery = try store.recoverInterruptedDrafts()
+                if let first = recovery.recovered.first {
+                    AppLaunch.firstNoteID = first
+                    services.notice("Recovered unfinished edits in Recovered Drafts.", actionTitle: "Open") { [weak services] in
+                        services?.openItem(first)
+                    }
+                }
+                if recovery.failed > 0 {
+                    services.report(StorageError("draft_recovery", "Some drafts could not be opened. They remain in this workspace for recovery."))
+                }
+            } catch { services.report(error) }
             services.startAgentBridgeIfEnabled()
             services.indexer.kick()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20) { _ = store.collectGarbage() }

@@ -118,7 +118,7 @@ private struct EditorScrollView: NSViewRepresentable {
         let header = NSHostingView(rootView: NoteHeaderView(model: model))
         header.sizingOptions = []
         textView.headerView = header
-        textView.setHeaderContentHeight(96)
+        textView.headerHeight = 114 // Estimate until SwiftUI measures the header.
         // The header scrolls with the text, so it lives inside the text view; to assistive technology it is presented as
         // what it is to a reader: the title, details and tags that come before the note's text.
         header.setAccessibilityParent(scroll)
@@ -126,6 +126,13 @@ private struct EditorScrollView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {}
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: ()) {
+        guard let text = nsView.documentView as? NoteTextView else { return }
+        // Break the ownership chain from the model through its text view and hosted header.
+        text.headerView = nil
+        nsView.documentView = nil
+    }
 }
 
 /// Lists the note header ahead of the text area, so VoiceOver reads title, details, tags and then the body.

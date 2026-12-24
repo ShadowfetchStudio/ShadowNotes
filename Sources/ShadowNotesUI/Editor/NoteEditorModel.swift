@@ -27,7 +27,15 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     private let token = "editor-" + UUID().uuidString
     private var isLoading = false
     private var dirty = false
+    // A write's result becomes visible after its queue barrier or main-queue completion.
+    private final class PendingWrite: @unchecked Sendable {
+        var result: Result<ItemSummary, Error>?
+    }
+    private var pendingWrite: PendingWrite?
+    private var baseRevision = 0
     private var saveWork: DispatchWorkItem?
+    private let draftSession = UUID()
+    private var checkpointWork: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
     private var embedModels: [UUID: EmbedModel] = [:]
     private static let saveQueue = DispatchQueue(label: "shadownotes.autosave", qos: .userInitiated)
@@ -71,6 +79,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         defer { isLoading = false }
         guard let note = try? services.store.note(noteID) else { missing = true; return }
         let selection = textView.selectedRange()
+        baseRevision = note.item.revision
         item = note.item
         title = note.item.title
         embedModels.removeAll()
@@ -82,7 +91,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         } else if let saved = Self.restore[noteID] {
             let length = textView.textStorage?.length ?? 0
             textView.setSelectedRange(NSRange(location: min(saved.selection.location, length), length: 0))
-            DispatchQueue.main.async { [weak self] in self?.textView.enclosingScrollView?.contentView.scroll(to: NSPoint(x: 0, y: saved.scroll)); self?.textView.enclosingScrollView.map { $0.reflectScrolledClipView($0.contentView) } }
+            textView.initialScrollOffset = saved.scroll
         }
         services.store.markOpened(noteID)
     }
@@ -97,13 +106,12 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     private func storeChanged(_ change: StoreChange) {
         guard change.itemIDs.contains(noteID) || change.scopes.contains(.tags) else { return }
-        let outside = !change.sources.subtracting([token]).isEmpty
+        guard !dirty, pendingWrite == nil else { return }
         guard let fresh = services.store.item(noteID) else { missing = true; return }
-        if outside, change.scopes.contains(.content), !dirty, fresh.revision != item?.revision {
-            load(keepSelection: true)   // e.g. an accepted agent edit or a restored revision
+        if fresh.revision != baseRevision {
+            load(keepSelection: true)
         } else {
             item = fresh
-            if !dirty, fresh.title != title { isLoading = true; title = fresh.title; isLoading = false }
         }
     }
 
@@ -113,6 +121,27 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     private func markDirty() {
         dirty = true
+        // Coalesce rapid typing without waiting for a pause. Serialization and disk I/O
+        // share the autosave queue, so an older checkpoint never follows a newer save.
+        if checkpointWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.checkpointWork = nil
+                guard self.dirty, !self.missing else { return }
+                let content = self.snapshot(), store = self.services.store, session = self.draftSession, id = self.noteID
+                Self.saveQueue.async { [weak self] in
+                    do {
+                        try store.checkpointDraft(session, noteID: id, title: content.title, blocks: content.blocks)
+                    } catch {
+                        DispatchQueue.main.async {
+                            if let self, self.dirty { self.saveState = .failed(error.localizedDescription) }
+                        }
+                    }
+                }
+            }
+            checkpointWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+        }
         if case .failed = saveState {} else { saveState = .editing }
         saveWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.save() }
@@ -126,40 +155,85 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     public func save() {
         saveWork?.cancel(); saveWork = nil
         guard dirty, !missing else { return }
+        guard pendingWrite == nil else { return }
         dirty = false
         saveState = .saving
         let content = snapshot()
         wordCount = Self.countWords(content.blocks)
-        let store = services.store, id = noteID, token = token
+        let store = services.store, id = noteID, token = token, expected = baseRevision
+        let session = draftSession
+        let write = PendingWrite()
+        pendingWrite = write
         Self.saveQueue.async { [weak self] in
-            let result = Result { try store.saveNote(id, title: content.title, blocks: content.blocks, source: token) }
+            write.result = Result { try store.commitDraft(session, noteID: id, title: content.title, blocks: content.blocks, expectedRevision: expected, source: token) }
             DispatchQueue.main.async {
-                guard let self else { return }
-                switch result {
-                case .success(let item):
-                    self.item = item
-                    if !self.dirty { self.saveState = .saved }
-                case .failure(let error):
-                    self.dirty = true   // keep the edits in memory and try again on the next change or on Retry
-                    self.saveState = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
-                }
+                guard let self, self.pendingWrite === write else { return }
+                self.complete(write)
+                if self.dirty, self.saveWork == nil, self.saveState == .editing { self.save() }
             }
         }
+    }
+
+    private func complete(_ write: PendingWrite) {
+        guard let result = write.result else { return }
+        pendingWrite = nil
+        switch result {
+        case .success(let saved):
+            item = saved
+            baseRevision = saved.revision
+            saveState = dirty ? .editing : .saved
+            if !dirty, let current = services.store.item(noteID), current.revision != baseRevision {
+                load(keepSelection: true)
+            }
+        case .failure(let error):
+            handleWriteFailure(error)
+        }
+    }
+
+    private func handleWriteFailure(_ error: Error) {
+        dirty = true
+        if (error as? StorageError)?.code == "revision_conflict" {
+            // A second editor or an accepted proposal won the race. Preserve both versions.
+            do {
+                let content = snapshot()
+                Self.saveQueue.sync {}
+                let copy = try services.store.preserveConflictingDraft(draftSession, noteID: noteID, title: content.title, blocks: content.blocks)
+                dirty = false
+                saveState = .saved
+                load(keepSelection: true)
+                services.notice("The original changed elsewhere. Your edits were saved in a separate note.",
+                                actionTitle: "Open Copy") { [weak services] in services?.openItem(copy.id) }
+                return
+            } catch {
+                saveState = .failed(error.localizedDescription)
+                services.report(error)
+                return
+            }
+        }
+        saveState = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        services.report(error)
     }
 
     /// Writes pending edits immediately (switching notes, quitting, before applying an agent change).
     public func flush() {
         saveWork?.cancel(); saveWork = nil
+        checkpointWork?.cancel(); checkpointWork = nil
         rememberPosition()
+        if dirty || pendingWrite != nil { Self.saveQueue.sync {} }
+        if let write = pendingWrite {
+            complete(write)
+        }
         guard dirty, !missing else { return }
         let content = snapshot()
-        Self.saveQueue.sync {}   // let an in-flight save finish first so writes stay ordered
         do {
-            item = try services.store.saveNote(noteID, title: content.title, blocks: content.blocks, source: token)
+            let saved = try services.store.commitDraft(draftSession, noteID: noteID, title: content.title, blocks: content.blocks,
+                                                   expectedRevision: baseRevision, source: token)
+            item = saved
+            baseRevision = saved.revision
             dirty = false
             saveState = .saved
         } catch {
-            saveState = .failed((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+            handleWriteFailure(error)
         }
     }
 

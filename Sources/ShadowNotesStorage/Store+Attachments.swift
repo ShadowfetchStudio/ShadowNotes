@@ -320,15 +320,21 @@ extension Store {
     public func collectGarbage(retention: TimeInterval = 7 * 24 * 3600) -> Int64 {
         sync {
             let cutoff = now().addingTimeInterval(-retention)
-            let pendingPayloads = (try? db.query("SELECT payload FROM proposals WHERE status = 'pending'") { $0.string("payload") }) ?? []
             let candidates = (try? db.query("""
                 SELECT * FROM attachments WHERE created_at < ? AND id NOT IN (SELECT attachment_id FROM attachment_refs)
                 """, [cutoff]) { Self.attachment($0) }) ?? []
-            let revisionText = candidates.isEmpty ? "" : ((try? db.query("SELECT snapshot FROM revisions") { $0.string("snapshot") }) ?? []).joined()
+            guard !candidates.isEmpty else { return 0 }
+            // Drafts can hold the only reference before an autosave commits.
+            // If retention data is unreadable, postpone collection rather than guessing.
+            guard let pendingPayloads = try? db.query("""
+                SELECT payload FROM proposals WHERE status = 'pending'
+                UNION ALL SELECT value FROM meta WHERE key GLOB 'draft:*'
+                UNION ALL SELECT snapshot FROM revisions
+                """, [], { $0.string("payload") }) else { return 0 }
             var freed: Int64 = 0
             for a in candidates {
                 let key = a.id.uuidString
-                if pendingPayloads.contains(where: { $0.contains(key) }) || revisionText.contains(key) { continue }
+                if pendingPayloads.contains(where: { $0.contains(key) }) { continue }
                 try? db.run("DELETE FROM attachments WHERE id = ?", [a.id])
                 if let sha = a.sha256, ((try? db.scalarInt("SELECT COUNT(*) FROM attachments WHERE sha256 = ?", [sha])) ?? 1) == 0 {
                     try? FileManager.default.removeItem(at: objectURL(sha: sha))

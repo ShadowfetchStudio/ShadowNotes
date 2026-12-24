@@ -218,10 +218,19 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         if headerView.frame != frame { headerView.frame = frame }
     }
 
+    // AppKit can scroll the insertion point while the hosting view measures its
+    // title. Restore the intended origin only once, after that first measurement.
+    var initialScrollOffset: CGFloat? = 0
+
     /// Called by the header when its natural height changes (title wrapped, tags added).
     public func setHeaderContentHeight(_ height: CGFloat) {
         let total = ceil(height) + 18
         if abs(total - headerHeight) > 0.5 { headerHeight = total } else { placeHeader() }
+        guard height > 0, let offset = initialScrollOffset, let scroll = enclosingScrollView else { return }
+        initialScrollOffset = nil
+        let clip = scroll.contentView
+        clip.scroll(to: NSPoint(x: 0, y: max(0, offset)))
+        scroll.reflectScrolledClipView(clip)
     }
 
     public func relayoutHeader() { placeHeader() }
