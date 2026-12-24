@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.." || exit 1
 suites=("$@"); [ ${#suites[@]} -eq 0 ] && suites=(CoreTests StorageTests AgentTests EditorTests)
 logs=.build/test-logs; mkdir -p "$logs"
 
-swift build --build-tests > "$logs/build.log" 2>&1 || { grep -E "error:" "$logs/build.log" | sort -u | cut -c1-300 | head -20; echo "BUILD FAILED"; exit 1; }
+swift build --build-tests > "$logs/build.log" 2>&1 || { grep -aE "error:" "$logs/build.log" | sort -u | cut -c1-300 | head -20; echo "BUILD FAILED"; exit 1; }
 products="$(swift build --show-bin-path)"
 
 pids=()
@@ -27,9 +27,9 @@ status=0
 for i in "${!suites[@]}"; do
   suite=${suites[$i]}
   wait "${pids[$i]}"; code=$?
-  total=$(grep -E "^[[:space:]]*Executed [0-9]+ test" "$logs/$suite.log" | tail -1 | sed -E 's/^[[:space:]]*//')
+  total=$(grep -aE "^[[:space:]]*Executed [0-9]+ test" "$logs/$suite.log" | tail -1 | sed -E 's/^[[:space:]]*//')
   [ $code -ne 0 ] && status=1
   printf "%-13s exit %d  %s\n" "$suite" "$code" "${total:-no summary, see $logs/$suite.log}"
-  grep -E "error: -\[" "$logs/$suite.log" | sed -E 's|^.*/Tests/|Tests/|' | cut -c1-260 | head -10
+  grep -aE "error: -\[" "$logs/$suite.log" | sed -E 's|^.*/Tests/|Tests/|' | cut -c1-260 | head -10
 done
 exit $status

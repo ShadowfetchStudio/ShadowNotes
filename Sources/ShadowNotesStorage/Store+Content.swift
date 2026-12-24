@@ -64,7 +64,7 @@ extension Store {
                 try writeBlocks(clean, itemID: id)
                 if !tags.isEmpty { try setTags(tags, for: id) }
                 try refreshDerived(noteID: id, blocks: clean)
-                try reindex(id)
+                if tags.isEmpty { try insertSearchEntry(id) } // setTags already indexed tagged notes
             }
             notify([.items, .content], items: [id])
             return self.item(id) ?? item
@@ -327,6 +327,11 @@ extension Store {
     /// Rebuilds the search row for one item from its current content.
     func reindex(_ id: UUID) throws {
         try db.run("DELETE FROM search WHERE item_id = ?", [id.uuidString])
+        try insertSearchEntry(id)
+    }
+
+    // FTS5 scans the entire unindexed UUID column on DELETE. Fresh notes have no old row.
+    private func insertSearchEntry(_ id: UUID) throws {
         guard let item = item(id), item.trashedAt == nil else { return }
         let body: String
         switch item.kind {
@@ -355,15 +360,16 @@ extension Store {
         }
     }
 
-    /// Drops and rebuilds the whole search index. Safe to run at any time; the index is derived data.
+    /// Replace rows in transactions so cancellation never clears unprocessed results.
     public func rebuildSearchIndex(progress: ((Double) -> Void)? = nil, isCancelled: () -> Bool = { false }) throws {
-        let ids = sync { (try? db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") }) ?? [] }
-        sync { try? db.run("DELETE FROM search") }
+        let ids = try sync { try db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") } }
         for (i, chunk) in stride(from: 0, to: ids.count, by: 200).map({ Array(ids[$0..<min($0 + 200, ids.count)]) }).enumerated() {
             if isCancelled() { return }
             try sync { try db.transaction { for id in chunk { try reindex(id) } } }
             progress?(min(1, Double((i + 1) * 200) / Double(max(ids.count, 1))))
         }
+        guard !isCancelled() else { return }
+        try sync { try db.run("DELETE FROM search WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NULL)") }
         progress?(1)
     }
 

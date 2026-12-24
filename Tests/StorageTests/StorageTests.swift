@@ -228,6 +228,14 @@ final class BoardStoreTests: StoreTestCase {
 }
 
 final class SearchTests: StoreTestCase {
+    func testCancelledRepairPreservesResults() throws {
+        let note = try store.createNote(in: nil, title: "Orchard", tags: ["survey"])
+        try store.rebuildSearchIndex(isCancelled: { true })
+        XCTAssertEqual(store.search(SearchQuery(text: "Orchard")).map { $0.item.id }, [note.id])
+        try store.rebuildSearchIndex()
+        XCTAssertEqual(store.indexedItemCount, 1)
+    }
+
     func testSearchFieldsFiltersAndUpdates() throws {
         let work = try store.createNotebook(name: "Work"), home = try store.createNotebook(name: "Home")
         let a = try store.createNote(in: work.id, title: "Quarterly review", blocks: [ContentBlock(.paragraph, "Revenue grew; the café expansion is on track.")])

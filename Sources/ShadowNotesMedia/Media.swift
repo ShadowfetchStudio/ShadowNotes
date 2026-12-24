@@ -177,14 +177,19 @@ public enum TextExtractor {
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return (nil, .failed) }
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3_000]
             guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return (nil, .failed) }
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            do {
-                try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                return (lines.joined(separator: "\n"), .done)
-            } catch { return (nil, .failed) }
+            // Prefer fast local indexing. Loading the accurate model can stall the entire queue.
+            for level in [VNRequestTextRecognitionLevel.fast, .accurate] {
+                guard !Task.isCancelled else { return (nil, .failed) }
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = level
+                request.usesLanguageCorrection = level == .accurate
+                do {
+                    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+                    let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                    return (String(lines.joined(separator: "\n").prefix(maxCharacters)), .done)
+                } catch { continue }
+            }
+            return (nil, .failed)
         default:
             return (nil, .unsupported)
         }
@@ -233,6 +238,7 @@ public final class MediaIndexer: @unchecked Sendable {
                 }
                 if a.category == .image && !recognizesTextInImages { store.setExtractedText(nil, status: .unsupported, for: a.id); continue }
                 let result = TextExtractor.extract(url: url, category: a.category)
+                if Task.isCancelled { return }
                 store.setExtractedText(result.text, status: result.status, for: a.id)
             }
         }

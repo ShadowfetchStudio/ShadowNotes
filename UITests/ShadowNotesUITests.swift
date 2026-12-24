@@ -16,10 +16,10 @@ final class ShadowNotesUITests: XCTestCase {
         try? FileManager.default.removeItem(at: workspace)
     }
 
-    private func launch() -> XCUIApplication {
+    private func launch(appearance: String = "light") -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["SHADOWNOTES_WORKSPACE"] = workspace.path
-        app.launchArguments += ["-welcomeDismissed", "YES", "-showMenuBarIcon", "NO", "-agentsEnabled", "NO", "-ApplePersistenceIgnoreState", "YES"]
+        app.launchArguments += ["-appearance", appearance, "-welcomeDismissed", "YES", "-showMenuBarIcon", "NO", "-agentsEnabled", "NO", "-ApplePersistenceIgnoreState", "YES"]
         app.launch()
         app.activate()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 20), "The main window should open")
@@ -32,6 +32,25 @@ final class ShadowNotesUITests: XCTestCase {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@ OR value CONTAINS %@", text, text, text)).firstMatch
     }
     private var body: XCUIElement { app.textViews["Note body"] }
+
+    func testPaperInBothAppearances() throws {
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        let title = named("Note title")
+        title.click()
+        title.typeText("Field notes from the coast\r")
+        body.click()
+        body.typeText("# North beach\rAt first light the tide left a line of clear shells along the sand.\r\r- Sketch the cove\r- Check the tide tables")
+        XCTAssertTrue(containing("Saved").waitForExistence(timeout: 8))
+        for mode in ["light", "dark"] {
+            app.terminate()
+            app = launch(appearance: mode)
+            XCTAssertTrue(containing("clear shells").waitForExistence(timeout: 10))
+            let shot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+            shot.name = mode
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+    }
 
     func testFirstLaunchOpensEditableNote() throws {
         XCTAssertTrue(body.waitForExistence(timeout: 10), "First launch should open straight into a note")
