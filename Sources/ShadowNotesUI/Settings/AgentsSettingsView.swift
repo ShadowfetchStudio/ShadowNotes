@@ -108,8 +108,13 @@ struct AgentsSettings: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(preset.displayName).font(.system(size: 15, weight: .semibold, design: .serif)).foregroundStyle(Theme.ink)
                 if let d = detection, preset != .other {
-                    StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.installed ? (d.version.map { "Installed · \($0)" } ?? "Installed") : "Not installed")
-                    StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.support.label, tint: d.support == .verifiedMCP ? Theme.success : Theme.secondaryInk)
+                    if preset == .grokBot && d.installed {
+                        let desktop = d.components.first { $0.name == "Grok Bot app" }
+                        StatusPill(symbol: "desktopcomputer", text: desktop.map { "App " + ($0.version ?? "installed") } ?? "App not installed")
+                    } else {
+                        StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.installed ? (d.version.map { "Installed · \($0)" } ?? "Installed") : "Not installed")
+                    }
+                    StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.connectorLabel, tint: d.support == .verifiedMCP ? Theme.success : Theme.secondaryInk)
                 }
                 Spacer()
                 Button("Add…") { wizardPreset = preset }.controlSize(.small).accessibilityLabel("Add \(preset.displayName)")
@@ -406,7 +411,7 @@ struct AddAgentWizard: View {
         case 0:
             if let detection {
                 HStack(spacing: 6) {
-                    StatusPill(symbol: AgentStatusStyle.symbol(detection.support), text: detection.support.label,
+                    StatusPill(symbol: AgentStatusStyle.symbol(detection.support), text: detection.connectorLabel,
                                tint: detection.support == .verifiedMCP ? Theme.success : Theme.secondaryInk)
                 }
                 Text(detection.detail).settingsCaption()
@@ -666,5 +671,12 @@ struct AgentDetailView: View {
         _ = KeychainStore.delete(account: clientID.uuidString)
         newToken = nil
         load(resetFields: false)
+    }
+}
+
+private extension AgentSetup.Detection {
+    var connectorLabel: String {
+        if preset == .grokBot && support == .verifiedMCP { return "CLI verified only" }
+        return support.label
     }
 }

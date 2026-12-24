@@ -169,6 +169,7 @@ public final class AppModel: ObservableObject {
 
     func reloadItems() {
         if isSearching || currentScope == nil { runSearch(); return }
+        searchGeneration += 1
         hits = nil
         if let scope = currentScope { items = store.items(in: scope, sort: sort) }
         pruneSelection()
@@ -204,6 +205,7 @@ public final class AppModel: ObservableObject {
     // MARK: Search
 
     private func scheduleSearch() {
+        searchGeneration += 1
         searchWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.runSearch() }
         searchWork = work
@@ -226,6 +228,7 @@ public final class AppModel: ObservableObject {
     }
 
     func runSearch() {
+        searchGeneration += 1
         searchWork?.cancel()
         let query: SearchQuery
         if case .smart(let id) = sidebar, !isSearching {
@@ -235,11 +238,10 @@ public final class AppModel: ObservableObject {
         } else if isSearching {
             query = buildQuery()
         } else { hits = nil; reloadItemsWithoutSearch(); return }
-        searchGeneration += 1
         let generation = searchGeneration, store = store
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = store.search(query)
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async { [weak self = self] in
                 guard let self, self.searchGeneration == generation else { return }
                 self.hits = result
             }

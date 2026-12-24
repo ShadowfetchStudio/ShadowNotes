@@ -11,9 +11,21 @@ public final class AgentService: @unchecked Sendable {
     public let appVersion: String
 
     /// Token bucket per client. Adjustable for tests.
-    public var rateCapacity: Double = Double(AgentContract.Limits.requestsPerMinute)
-    public var rateRefillPerSecond: Double = Double(AgentContract.Limits.requestsPerMinute) / 60
-    public var maxPendingProposals = AgentContract.Limits.maxPendingProposalsPerClient
+    private var capacity = Double(AgentContract.Limits.requestsPerMinute)
+    private var refill = Double(AgentContract.Limits.requestsPerMinute) / 60
+    private var pendingLimit = AgentContract.Limits.maxPendingProposalsPerClient
+    public var rateCapacity: Double {
+        get { lock.withLock { capacity } }
+        set { lock.withLock { capacity = newValue } }
+    }
+    public var rateRefillPerSecond: Double {
+        get { lock.withLock { refill } }
+        set { lock.withLock { refill = newValue } }
+    }
+    public var maxPendingProposals: Int {
+        get { lock.withLock { pendingLimit } }
+        set { lock.withLock { pendingLimit = newValue } }
+    }
 
     private let lock = NSLock()
     private var buckets: [UUID: (tokens: Double, at: Date)] = [:]
@@ -87,8 +99,8 @@ public final class AgentService: @unchecked Sendable {
     private func takeToken(for id: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let now = Date()
-        var bucket = buckets[id] ?? (rateCapacity, now)
-        bucket.tokens = min(rateCapacity, bucket.tokens + now.timeIntervalSince(bucket.at) * rateRefillPerSecond)
+        var bucket = buckets[id] ?? (capacity, now)
+        bucket.tokens = min(capacity, bucket.tokens + now.timeIntervalSince(bucket.at) * refill)
         bucket.at = now
         defer { buckets[id] = bucket }
         guard bucket.tokens >= 1 else { return false }
@@ -253,6 +265,7 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private func checkQuota(_ client: AgentClient) throws {
+        let maxPendingProposals = self.maxPendingProposals
         guard store.proposals(status: .pending, clientID: client.id, limit: maxPendingProposals + 1).count < maxPendingProposals else {
             throw AgentError(.rateLimited, "\(maxPendingProposals) suggestions from this connection are still waiting for the user. Wait until some are reviewed.")
         }

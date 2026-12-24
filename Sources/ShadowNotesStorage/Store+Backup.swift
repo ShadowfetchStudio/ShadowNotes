@@ -173,6 +173,12 @@ extension Store {
         defer { try? fm.removeItem(at: work) }
         for sub in ["records/notes", "records/boards", "media", "readable"] { try fm.createDirectory(at: work.appendingPathComponent(sub), withIntermediateDirectories: true) }
 
+        // Detect writes from this connection and other processes without holding the
+        // writer queue during media I/O. Never replace a backup with mixed revisions.
+        func revision() throws -> (Int, Int) {
+            try sync { (try db.scalarInt("SELECT total_changes()"), try db.scalarInt("PRAGMA data_version")) }
+        }
+        let startRevision = try revision()
         var manifest = ArchiveManifest()
         manifest.createdAt = now()
         let (allNotebooks, summaries): ([Notebook], [ItemSummary]) = try sync {
@@ -203,10 +209,16 @@ extension Store {
         for (index, summary) in summaries.enumerated() {
             var record = ArchiveItem(summary: summary)
             let readableName: String = {
-                var base = Validation.sanitizeFilename(summary.displayTitle, fallback: "Untitled")
-                var n = 2
-                while !usedNames.insert(base.lowercased()).inserted { base = Validation.sanitizeFilename(summary.displayTitle) + " \(n)"; n += 1 }
-                return base
+                var stem = Validation.sanitizeFilename(summary.displayTitle, fallback: "Untitled")
+                while stem.utf8.count > 200 { stem.removeLast() }
+                if stem.isEmpty { stem = "Untitled" }
+                if summary.kind == .board { stem += " (board)" }
+                var candidate = stem, n = 2
+                while !usedNames.insert(candidate.lowercased()).inserted {
+                    candidate = stem + " \(n)"
+                    n += 1
+                }
+                return candidate
             }()
             switch summary.kind {
             case .note:
@@ -224,7 +236,7 @@ extension Store {
                 attachmentIDs.formUnion(doc.nodes.compactMap(\.attachmentID))
                 try write(record, "records/boards/\(summary.id.uuidString).json")
                 try BoardOutline.markdown(title: summary.title, doc: doc, itemTitle: { titles[$0] })
-                    .write(to: work.appendingPathComponent("readable/\(readableName) (board).md"), atomically: true, encoding: .utf8)
+                    .write(to: work.appendingPathComponent("readable/\(readableName).md"), atomically: true, encoding: .utf8)
             }
             progress?(0.4 * Double(index + 1) / Double(max(summaries.count, 1)))
         }
@@ -246,6 +258,9 @@ extension Store {
                 try fm.copyItem(at: source, to: dir.appendingPathComponent("data"))
             }
             progress?(0.4 + 0.4 * Double(index + 1) / Double(max(ordered.count, 1)))
+        }
+        guard try revision() == startRevision else {
+            throw StorageError("archive_changed", "The workspace changed during backup. Wait for edits and indexing to finish, then try again. The previous backup is unchanged.")
         }
         try write(archived, "records/attachments.json")
 

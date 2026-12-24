@@ -97,13 +97,13 @@ public final class ThumbnailService: @unchecked Sendable {
 
     /// Returns a thumbnail no larger than `maxPixel` on its longest side, or nil when none can be made.
     public func thumbnail(for attachment: Attachment, maxPixel: Int = 640) async -> NSImage? {
-        let key = "\(attachment.id.uuidString)-\(maxPixel)" as NSString
-        if let hit = memory.object(forKey: key) { return hit }
+        let key = "\(attachment.id.uuidString)-\(maxPixel)"
+        if let hit = memory.object(forKey: key as NSString) { return hit }
         return await withCheckedContinuation { continuation in
             queue.async { [self] in
                 let disk = cacheURL(attachment.id, maxPixel)
                 if let image = NSImage(contentsOf: disk) {
-                    memory.setObject(image, forKey: key, cost: maxPixel * maxPixel * 4)
+                    memory.setObject(image, forKey: key as NSString, cost: maxPixel * maxPixel * 4)
                     continuation.resume(returning: image); return
                 }
                 guard let url = store.resolve(attachment).url, let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
@@ -111,7 +111,7 @@ public final class ThumbnailService: @unchecked Sendable {
                     continuation.resume(returning: nil); return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                memory.setObject(image, forKey: key, cost: cg.width * cg.height * 4)
+                memory.setObject(image, forKey: key as NSString, cost: cg.width * cg.height * 4)
                 if let dest = CGImageDestinationCreateWithURL(disk as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
                     CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
                     CGImageDestinationFinalize(dest)
@@ -205,7 +205,12 @@ public final class MediaIndexer: @unchecked Sendable {
     private let lock = NSLock()
     public var onProgress: (@Sendable (Progress) -> Void)?
     /// When false, images are not OCR'd (the user can turn text recognition off in Settings → Privacy).
-    public var recognizesTextInImages = true
+    private var ocrEnabled = true
+    private var requested = false
+    public var recognizesTextInImages: Bool {
+        get { lock.withLock { ocrEnabled } }
+        set { lock.withLock { ocrEnabled = newValue } }
+    }
 
     public init(store: Store) { self.store = store }
 
@@ -213,16 +218,36 @@ public final class MediaIndexer: @unchecked Sendable {
 
     public func kick() {
         lock.lock(); defer { lock.unlock() }
-        guard task == nil else { return }
+        guard task == nil else { requested = true; return }
+        startLocked()
+    }
+
+    private func startLocked() {
+        requested = false
         task = Task.detached(priority: .utility) { [weak self] in
             await self?.run()
             self?.finish()
         }
     }
 
-    public func cancel() { lock.lock(); task?.cancel(); task = nil; lock.unlock() }
+    public func cancel() {
+        lock.withLock {
+            requested = false
+            task?.cancel()
+        }
+    }
 
-    private func finish() { lock.lock(); task = nil; lock.unlock(); onProgress?(Progress(remaining: 0, isRunning: false)) }
+    private func finish() {
+        lock.lock()
+        task = nil
+        if requested {
+            startLocked()
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        onProgress?(Progress(remaining: 0, isRunning: false))
+    }
 
     private func run() async {
         while !Task.isCancelled {
@@ -239,6 +264,7 @@ public final class MediaIndexer: @unchecked Sendable {
                 if a.category == .image && !recognizesTextInImages { store.setExtractedText(nil, status: .unsupported, for: a.id); continue }
                 let result = TextExtractor.extract(url: url, category: a.category)
                 if Task.isCancelled { return }
+                if a.category == .image && !recognizesTextInImages { continue }
                 store.setExtractedText(result.text, status: result.status, for: a.id)
             }
         }

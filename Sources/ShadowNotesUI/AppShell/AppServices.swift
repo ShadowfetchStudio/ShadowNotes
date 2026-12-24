@@ -225,12 +225,26 @@ public final class AppServices: ObservableObject {
         return dest
     }
 
+    static func mayOpenExternally(_ url: URL, category: MediaCategory) -> Bool {
+        guard url.isFileURL, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true else { return false }
+        let ext = url.pathExtension.lowercased()
+        switch category {
+        case .image: return ["jpg","jpeg","png","heic","heif","gif","webp","tiff","tif","bmp","avif"].contains(ext)
+        case .video: return ["mov","mp4","m4v","webm","mkv"].contains(ext)
+        case .audio: return ["wav","mp3","m4a","flac","aiff","aif","ogg","caf"].contains(ext)
+        case .pdf: return ext == "pdf"
+        case .text: return ["txt","md","markdown","csv","tsv"].contains(ext)
+        case .other: return false
+        }
+    }
+
     /// Opens in the default app. Files that could run code (scripts, apps, unknown binaries) are never launched; they are revealed instead.
     public func openExternally(_ a: Attachment) {
         guard let url = materialize(a) else { report(StorageError("file_missing", "“\(a.filename)” is not available. If it was linked, use Relink to point to it again.")); return }
-        switch a.category {
-        case .image, .video, .audio, .pdf, .text: NSWorkspace.shared.open(url)
-        case .other:
+        if Self.mayOpenExternally(url, category: a.category) {
+            NSWorkspace.shared.open(url)
+        } else {
             NSWorkspace.shared.activateFileViewerSelecting([url])
             notice("“\(a.filename)” was revealed in Finder. ShadowNotes does not open files that could run code.")
         }

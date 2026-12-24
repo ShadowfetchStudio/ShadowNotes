@@ -59,6 +59,26 @@ final class CopiedMediaTests: StoreTestCase {
         XCTAssertNotNil(thumbnail)
     }
 
+    @MainActor
+    func testCopiedVideoPlayPauseAndSeek() async throws {
+        let source = root.appendingPathComponent("transport.mov")
+        try clip(at: source)
+        let attachment = try store.importFile(at: source)
+        let url = try XCTUnwrap(store.resolve(attachment).url)
+        let player = AVPlayer(playerItem: AVPlayerItem(asset: MediaAsset.make(for: attachment, at: url)))
+        player.play()
+        for _ in 0..<150 {
+            if player.currentTime().seconds > 0.05 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        player.pause()
+        XCTAssertGreaterThan(player.currentTime().seconds, 0.05)
+        XCTAssertEqual(player.rate, 0)
+        let sought = await player.seek(to: CMTime(value: 4, timescale: 10), toleranceBefore: .zero, toleranceAfter: .zero)
+        XCTAssertTrue(sought)
+        XCTAssertEqual(player.currentTime().seconds, 0.4, accuracy: 0.05)
+    }
+
     func testFileThatIsNotReallyMediaIsReportedAsUnplayable() async throws {
         let attachment = try store.importFile(at: try tempFile("broken.mov", Data("this is not a movie".utf8)))
         let url = try XCTUnwrap(store.resolve(attachment).url)

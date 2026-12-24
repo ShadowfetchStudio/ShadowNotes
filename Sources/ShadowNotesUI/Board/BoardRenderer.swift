@@ -38,6 +38,11 @@ final class BoardRenderer {
     // Derived data that only changes when the cards or connections change, not on every pan/zoom frame.
     private var cachedNodes: [BoardNode] = [], ordered: [BoardNode] = [], byID: [UUID: BoardNode] = [:]
     private var cachedEdges: [BoardEdge] = [], offsets: [UUID: Double] = [:]
+    // A padded neighborhood amortizes culling over small trackpad movements.
+    // Keep document order for overlapping nodes and parallel edges.
+    private var neighborhood = CGRect.null
+    private var nearbyNodes: [BoardNode] = []
+    private var nearbyEdges: [BoardEdge] = []
     private var appearanceName = ""
     private(set) var lastDrawnNodeCount = 0
 
@@ -78,16 +83,29 @@ final class BoardRenderer {
         styleCache.removeAll(keepingCapacity: true)
         appearanceName = NSAppearance.currentDrawing().name.rawValue
         if state.nodes != cachedNodes {
+            neighborhood = .null
             cachedNodes = state.nodes
             ordered = BoardGeometry.drawOrder(state.nodes)
             byID = Dictionary(state.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             if layoutCache.count > state.nodes.count + 500 { layoutCache.removeAll(keepingCapacity: true) }
         }
         if state.edges != cachedEdges {
+            neighborhood = .null
             cachedEdges = state.edges
             offsets = BoardGeometry.parallelOffsets(for: state.edges)
         }
-        let visible = BoardGeometry.visibleNodes(ordered, in: state.visibleRect)
+        if neighborhood.isNull || !neighborhood.contains(state.visibleRect) ||
+            neighborhood.width > 5 * max(1, state.visibleRect.width) {
+            neighborhood = state.visibleRect.insetBy(dx: -state.visibleRect.width / 2, dy: -state.visibleRect.height / 2)
+            nearbyNodes = BoardGeometry.visibleNodes(ordered, in: neighborhood)
+            let bounds = neighborhood.insetBy(dx: -60, dy: -60)
+            nearbyEdges = state.edges.filter { edge in
+                guard let a = byID[edge.from], let b = byID[edge.to] else { return false }
+                let reach = abs(offsets[edge.id] ?? 0) * 2 + 2
+                return a.rect.union(b.rect).insetBy(dx: -reach, dy: -reach).intersects(bounds)
+            }
+        }
+        let visible = BoardGeometry.visibleNodes(nearbyNodes, in: state.visibleRect)
         lastDrawnNodeCount = visible.count
 
         let t0 = CACurrentMediaTime()
@@ -155,7 +173,7 @@ final class BoardRenderer {
         var batched = 0
         // Butt caps: round caps make batched hairlines roughly eight times slower to rasterize, and arrowheads cover the ends anyway.
         ctx.setLineCap(.butt)
-        for edge in state.edges {
+        for edge in nearbyEdges {
             guard let a = byID[edge.from], let b = byID[edge.to] else { continue }
             let offset = offsets[edge.id] ?? 0
             let reach = abs(offset) * 2 + 2
