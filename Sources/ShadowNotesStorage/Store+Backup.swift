@@ -113,6 +113,40 @@ enum ArchiveTool {
         }
     }
 
+    static func isDigest(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    // Use the same complete file inventory for writing and verification. Ignore only
+    // the root manifest, which cannot include a digest of itself.
+    static func inventory(in root: URL) throws -> [ArchiveManifest.FileEntry] {
+        var failure: Error?
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                                        errorHandler: { _, error in failure = error; return false }) else {
+            throw StorageError("archive_invalid", "The backup folder cannot be read.")
+        }
+        var entries: [ArchiveManifest.FileEntry] = []
+        let prefix = root.resolvingSymlinksInPath().pathComponents.count
+        for case let file as URL in files {
+            let info = try file.resourceValues(forKeys: keys)
+            guard info.isSymbolicLink != true else { throw StorageError("archive_unsafe", "A backup cannot contain symbolic links.") }
+            if info.isDirectory == true { continue }
+            let path = file.resolvingSymlinksInPath().pathComponents.dropFirst(prefix).joined(separator: "/")
+            if path == "manifest.json" { continue }
+            guard info.isRegularFile == true, let size = info.fileSize, entries.count < maxEntries else {
+                throw StorageError("archive_invalid", "The backup contains unreadable files or too many entries.")
+            }
+            let digest = try sha256(of: file)
+            if path.hasPrefix("media/"), path != "media/\(digest)/data" {
+                throw StorageError("archive_corrupt", "A copied attachment has changed or is damaged. Check your original files.")
+            }
+            entries.append(.init(path: path, sha256: digest, size: Int64(size)))
+        }
+        if let failure { throw failure }
+        return entries.sorted { $0.path < $1.path }
+    }
+
     static func sha256(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -141,8 +175,8 @@ extension Store {
 
         var manifest = ArchiveManifest()
         manifest.createdAt = now()
-        let (allNotebooks, summaries): ([Notebook], [ItemSummary]) = sync {
-            var nbs = notebooks()
+        let (allNotebooks, summaries): ([Notebook], [ItemSummary]) = try sync {
+            var nbs = try db.query("SELECT * FROM notebooks ORDER BY sort_index, name COLLATE NOCASE") { Self.notebook($0) }
             var scopeIDs: Set<UUID>?
             if let notebookIDs {
                 var s = Set<UUID>()
@@ -150,7 +184,7 @@ extension Store {
                 scopeIDs = s
                 nbs = nbs.filter { s.contains($0.id) }
             }
-            let all = (try? db.query("SELECT \(Self.itemColumns) FROM items ORDER BY created_at") { Self.item($0) }) ?? []
+            let all = try db.query("SELECT \(Self.itemColumns) FROM items ORDER BY created_at") { Self.item($0) }
             return (nbs, all.filter { item in scopeIDs.map { ids in item.notebookID.map(ids.contains) ?? false } ?? true })
         }
         func write<T: Encodable>(_ value: T, _ path: String) throws {
@@ -161,7 +195,7 @@ extension Store {
         }
         try write(allNotebooks, "records/notebooks.json")
         try write(summaries, "records/items.json")
-        try write(smartCollections(), "records/smart_collections.json")
+        try write(notebookIDs == nil ? smartCollections() : [], "records/smart_collections.json")
 
         var attachmentIDs = Set<UUID>()
         let titles = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.displayTitle) })
@@ -181,7 +215,7 @@ extension Store {
                 attachmentIDs.formUnion(blocks.compactMap(\.attachmentID))
                 try write(record, "records/notes/\(summary.id.uuidString).json")
                 let md = Markdown.export(title: summary.title, blocks: blocks, attachmentPath: { id in
-                    self.attachment(id).flatMap { a in a.sha256.map { "../media/\($0)/\(a.filename)" } }
+                    self.attachment(id).flatMap { a in a.sha256.map { "../media/\($0)/data" } }
                 }, itemTitle: { titles[$0] })
                 try md.write(to: work.appendingPathComponent("readable/\(readableName).md"), atomically: true, encoding: .utf8)
             case .board:
@@ -198,11 +232,13 @@ extension Store {
         var archived: [ArchiveAttachment] = []
         let ordered = attachmentIDs.sorted { $0.uuidString < $1.uuidString }
         for (index, id) in ordered.enumerated() {
-            guard let a = attachment(id) else { continue }
-            let original = sync { (try? db.first("SELECT original_path FROM attachments WHERE id = ?", [id]) { $0.optString("original_path") }) ?? nil }
-            archived.append(ArchiveAttachment(attachment: a, originalPath: original))
+            let missing = StorageError("file_missing", "A referenced attachment is missing. Restore it before replacing the backup.")
+            guard let a = attachment(id) else { throw missing }
+            // A backup is not authorization to open the same path on another computer.
+            archived.append(ArchiveAttachment(attachment: a, originalPath: nil))
             if a.storage == .linked { manifest.externalFiles.append(a.filename); continue }
-            guard let sha = a.sha256, let source = resolve(a).url else { continue }
+            guard let sha = a.sha256, ArchiveTool.isDigest(sha), let source = resolve(a).url,
+                  let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw missing }
             let dir = work.appendingPathComponent("media/\(sha)", isDirectory: true)
             if !fm.fileExists(atPath: dir.path) {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -217,14 +253,7 @@ extension Store {
         manifest.noteCount = summaries.filter { $0.kind == .note }.count
         manifest.boardCount = summaries.filter { $0.kind == .board }.count
         manifest.attachmentCount = archived.count
-        if let e = fm.enumerator(at: work, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) {
-            for case let url as URL in e where (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
-                let relative = String(url.resolvingSymlinksInPath().path.dropFirst(work.resolvingSymlinksInPath().path.count + 1))
-                let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-                manifest.files.append(.init(path: relative, sha256: try ArchiveTool.sha256(of: url), size: size))
-            }
-        }
-        manifest.files.sort { $0.path < $1.path }
+        manifest.files = try ArchiveTool.inventory(in: work)
         try write(manifest, "manifest.json")
         progress?(0.9)
         try ArchiveTool.zip(directory: work, to: destination)
@@ -258,12 +287,11 @@ extension Store {
             guard manifest.version == 1, manifest.schemaVersion <= shadowNotesSchemaVersion else {
                 throw StorageError("archive_too_new", "That backup was made by a newer version of ShadowNotes. Update the app to restore it.")
             }
-            for entry in manifest.files {
-                guard !entry.path.split(separator: "/").contains(".."), !entry.path.hasPrefix("/") else { throw StorageError("archive_unsafe", "That backup lists unsafe file paths and was not opened.") }
-                let file = root.appendingPathComponent(entry.path)
-                guard fm.fileExists(atPath: file.path), try ArchiveTool.sha256(of: file) == entry.sha256 else {
-                    throw StorageError("archive_corrupt", "The backup is damaged: “\(entry.path)” is missing or does not match its checksum. Nothing was imported.")
-                }
+            let inventory = try ArchiveTool.inventory(in: root)
+            let names = Set(inventory.map(\.path))
+            guard inventory == manifest.files.sorted(by: { $0.path < $1.path }),
+                  names.isSuperset(of: ["records/notebooks.json", "records/items.json", "records/attachments.json"]) else {
+                throw StorageError("archive_corrupt", "Backup records, sizes or checksums do not match the manifest. Nothing was imported.")
             }
             return (manifest, root)
         } catch {
@@ -276,7 +304,7 @@ extension Store {
     @discardableResult
     public func importArchive(from url: URL, collisions: CollisionPolicy = .skip, progress: ((Double) -> Void)? = nil) throws -> ImportSummary {
         let fm = FileManager.default
-        let (_, root) = try Self.verifyArchive(at: url, staging: paths.staging)
+        let (manifest, root) = try Self.verifyArchive(at: url, staging: paths.staging)
         defer {
             // The verified copy lives directly under staging, possibly one level above `root`.
             var top = root
@@ -291,17 +319,28 @@ extension Store {
         let summaries = try read([ItemSummary].self, "records/items.json")
         let archivedAttachments = try read([ArchiveAttachment].self, "records/attachments.json")
         let collections = (try? read([SmartCollection].self, "records/smart_collections.json")) ?? []
+        let archivedIDs = Set(archivedAttachments.map { $0.attachment.id })
+        let invalid = StorageError("archive_corrupt", "The backup contains inconsistent records. Nothing was imported.")
+        guard archivedIDs.count == archivedAttachments.count, archivedIDs.count == manifest.attachmentCount,
+              Set(summaries.map(\.id)).count == summaries.count,
+              summaries.filter({ $0.kind == .note }).count == manifest.noteCount,
+              summaries.filter({ $0.kind == .board }).count == manifest.boardCount,
+              Set(archivedNotebooks.map(\.id)).count == archivedNotebooks.count,
+              archivedNotebooks.count == manifest.notebookCount else { throw invalid }
         var summary = ImportSummary()
 
         // Media first: objects are content-addressed, so re-importing identical bytes is harmless and nothing is duplicated.
         for (index, entry) in archivedAttachments.enumerated() {
             let a = entry.attachment
-            if a.storage == .copied, let sha = a.sha256 {
+            if a.storage == .copied {
+                guard let sha = a.sha256, ArchiveTool.isDigest(sha) else { throw invalid }
                 let source = root.appendingPathComponent("media/\(sha)/data")
-                guard fm.fileExists(atPath: source.path) else { summary.missingMedia.append(a.filename); continue }
+                guard let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw invalid }
                 guard try ArchiveTool.sha256(of: source) == sha else { throw StorageError("archive_corrupt", "Media for “\(a.filename)” does not match its checksum. Nothing was imported.") }
                 let dest = objectURL(sha: sha)
-                if !fm.fileExists(atPath: dest.path) {
+                if fm.fileExists(atPath: dest.path) {
+                    guard try ArchiveTool.sha256(of: dest) == sha else { throw StorageError("archive_corrupt", "An existing media file is damaged. Restore the backup into a new workspace.") }
+                } else {
                     try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try fm.copyItem(at: source, to: dest)
                     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
@@ -315,8 +354,8 @@ extension Store {
                 for entry in archivedAttachments where attachment(entry.attachment.id) == nil {
                     var a = entry.attachment
                     a.filename = Validation.sanitizeFilename(a.filename)
-                    if a.storage == .copied, summary.missingMedia.contains(a.filename) { continue }
-                    try insertAttachment(a, bookmark: nil, originalPath: entry.originalPath)
+                    if a.storage == .linked { summary.missingMedia.append(a.filename) }
+                    try insertAttachment(a, bookmark: nil, originalPath: nil)
                     summary.attachments += 1
                 }
                 // Parents before children.
@@ -334,10 +373,20 @@ extension Store {
                     }
                     pending = next
                 }
+                guard pending.isEmpty else { throw invalid }
                 for original in summaries {
                     var item = original
                     let path = "records/\(item.kind == .note ? "notes" : "boards")/\(item.id.uuidString).json"
                     let record = try read(ArchiveItem.self, path)
+                    guard record.summary == original else { throw invalid }
+                    switch original.kind {
+                    case .note:
+                        guard let blocks = record.blocks, record.board == nil,
+                              archivedIDs.isSuperset(of: blocks.compactMap(\.attachmentID)) else { throw invalid }
+                    case .board:
+                        guard let board = record.board, record.blocks == nil,
+                              archivedIDs.isSuperset(of: board.nodes.compactMap(\.attachmentID)) else { throw invalid }
+                    }
                     if let nb = item.notebookID, notebook(nb) == nil { item.notebookID = nil }
                     var remapNodes = false
                     if let existing = self.item(item.id) {
@@ -417,8 +466,8 @@ extension Store {
         for id in ids {
             guard let item = item(id) else { continue }
             var base = Validation.sanitizeFilename(item.displayTitle), n = 2
-            while !used.insert(base.lowercased()).inserted { base = Validation.sanitizeFilename(item.displayTitle) + " \(n)"; n += 1 }
             let ext = format == .markdown ? "md" : "txt"
+            while fm.fileExists(atPath: directory.appendingPathComponent(base + "." + ext).path) || !used.insert(base.lowercased()).inserted { base = Validation.sanitizeFilename(item.displayTitle) + " \(n)"; n += 1 }
             let dest = directory.appendingPathComponent(base + "." + ext)
             let text: String
             switch item.kind {
@@ -444,7 +493,7 @@ extension Store {
                     text = Markdown.export(title: item.title, blocks: blocks, attachmentPath: { names[$0] }, itemTitle: { self.item($0)?.displayTitle })
                 }
             }
-            try text.write(to: dest, atomically: true, encoding: .utf8)
+            try Data(text.utf8).write(to: dest, options: .withoutOverwriting)
             written.append(dest)
         }
         return written

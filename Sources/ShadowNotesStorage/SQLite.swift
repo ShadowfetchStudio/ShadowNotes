@@ -172,15 +172,15 @@ public final class Database {
     public func transaction<T>(_ body: () throws -> T) throws -> T {
         let name = "sp\(transactionDepth)"
         try exec(transactionDepth == 0 ? "BEGIN IMMEDIATE" : "SAVEPOINT \(name)")
+        let outermost = transactionDepth == 0
         transactionDepth += 1
+        defer { transactionDepth -= 1 }
         do {
             let result = try body()
-            transactionDepth -= 1
-            try exec(transactionDepth == 0 ? "COMMIT" : "RELEASE \(name)")
+            try exec(outermost ? "COMMIT" : "RELEASE \(name)")
             return result
         } catch {
-            transactionDepth -= 1
-            try? exec(transactionDepth == 0 ? "ROLLBACK" : "ROLLBACK TO \(name); RELEASE \(name)")
+            try? exec(outermost ? "ROLLBACK" : "ROLLBACK TO \(name); RELEASE \(name)")
             throw error
         }
     }

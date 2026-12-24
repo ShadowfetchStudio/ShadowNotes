@@ -46,8 +46,12 @@ extension Store {
     }
 
     func blocks(of id: UUID) throws -> [ContentBlock] {
-        try db.query("SELECT payload FROM blocks WHERE item_id = ? ORDER BY position", [id]) { $0.string("payload") }
-            .compactMap { try? JSON.decode(ContentBlock.self, $0) }
+        try db.query("SELECT id, payload FROM blocks WHERE item_id = ? ORDER BY position", [id]) { row in
+            guard let block = try? JSON.decode(ContentBlock.self, row.string("payload")), block.id == row.uuid("id") else {
+                throw StorageError("record_corrupt", "A note block is damaged. Restore this note from a verified backup.")
+            }
+            return block
+        }
     }
 
     @discardableResult
@@ -114,7 +118,9 @@ extension Store {
                 if old.payload != payload { try db.run("UPDATE blocks SET payload = ?, position = ? WHERE id = ?", [payload, position, key]); changed = true }
                 else if old.position != position { try db.run("UPDATE blocks SET position = ? WHERE id = ?", [position, key]); changed = true }
             } else {
-                // A block ID that already belongs to another note is a caller bug; replacing would steal it.
+                guard try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE id = ?", [block.id]) == 0 else {
+                    throw StorageError("invalid_argument", "A block ID is already used by a board card.")
+                }
                 try db.run("INSERT INTO blocks(id, item_id, position, payload) VALUES(?,?,?,?)", [key, itemID, position, payload])
                 changed = true
             }
@@ -196,10 +202,18 @@ extension Store {
     }
 
     func boardDocument(_ id: UUID) throws -> BoardDocument {
-        let nodes = try db.query("SELECT payload FROM nodes WHERE item_id = ? ORDER BY z, rowid", [id]) { $0.string("payload") }
-            .compactMap { try? JSON.decode(BoardNode.self, $0) }
+        let nodes = try db.query("SELECT id, payload FROM nodes WHERE item_id = ? ORDER BY z, rowid", [id]) { row in
+            guard let node = try? JSON.decode(BoardNode.self, row.string("payload")), node.id == row.uuid("id") else {
+                throw StorageError("record_corrupt", "A board card is damaged. Restore this board from a verified backup.")
+            }
+            return node
+        }
         let edges = try db.query("SELECT id, from_id, to_id, label, directed FROM edges WHERE item_id = ? ORDER BY rowid", [id]) {
             BoardEdge(id: $0.uuid("id"), from: $0.uuid("from_id"), to: $0.uuid("to_id"), label: $0.string("label"), directed: $0.bool("directed"))
+        }
+        let ids = Set(nodes.map(\.id))
+        guard edges.allSatisfy({ ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }) else {
+            throw StorageError("record_corrupt", "A connection points outside this board. Restore it from a verified backup.")
         }
         let viewport = (try db.first("SELECT viewport FROM items WHERE id = ?", [id]) { $0.optString("viewport") } ?? nil)
             .flatMap { try? JSON.decode(BoardViewport.self, $0) } ?? BoardViewport()
@@ -245,25 +259,29 @@ extension Store {
         for id in change.deleteNodeIDs {
             try db.run("DELETE FROM nodes WHERE id = ? AND item_id = ?", [id, boardID])
             try db.run("DELETE FROM edges WHERE item_id = ? AND (from_id = ? OR to_id = ?)", [boardID, id, id])
-            try db.run("DELETE FROM attachment_refs WHERE owner_id = ?", [id])
-            try db.run("DELETE FROM links WHERE owner_id = ?", [id])
+            try db.run("DELETE FROM attachment_refs WHERE owner_id = ? AND item_id = ?", [id, boardID])
+            try db.run("DELETE FROM links WHERE owner_id = ? AND source_item_id = ?", [id, boardID])
         }
-        if !change.upsertNodes.isEmpty {
-            let count = try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ?", [boardID])
-            guard count + change.upsertNodes.count <= Limits.maxNodesPerBoard + change.upsertNodes.count else {
-                throw StorageError("too_large", "A board can hold at most \(Limits.maxNodesPerBoard) cards.")
-            }
-        }
+        var count = change.upsertNodes.isEmpty ? 0 : try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ?", [boardID])
         for raw in change.upsertNodes {
             let node = try Validation.sanitizeNode(raw)
             let owner = try db.first("SELECT item_id FROM nodes WHERE id = ?", [node.id]) { $0.uuid("item_id") }
             if let owner, owner != boardID { throw StorageError("invalid_argument", "A card ID is already used on another board.") }
+            if owner == nil {
+                count += 1
+                guard count <= Limits.maxNodesPerBoard else {
+                    throw StorageError("too_large", "A board can hold at most \(Limits.maxNodesPerBoard) cards.")
+                }
+                guard try db.scalarInt("SELECT COUNT(*) FROM blocks WHERE id = ?", [node.id]) == 0 else {
+                    throw StorageError("invalid_argument", "A card ID is already used by a note block.")
+                }
+            }
             try db.run("""
                 INSERT INTO nodes(id, item_id, x, y, w, h, z, payload) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h, z = excluded.z, payload = excluded.payload
                 """, [node.id, boardID, node.x, node.y, node.width, node.height, node.z, try JSON.string(node)])
-            try db.run("DELETE FROM attachment_refs WHERE owner_id = ?", [node.id])
-            try db.run("DELETE FROM links WHERE owner_id = ?", [node.id])
+            try db.run("DELETE FROM attachment_refs WHERE owner_id = ? AND item_id = ?", [node.id, boardID])
+            try db.run("DELETE FROM links WHERE owner_id = ? AND source_item_id = ?", [node.id, boardID])
             if let a = node.attachmentID { try db.run("INSERT OR IGNORE INTO attachment_refs(attachment_id, item_id, owner_id) VALUES(?,?,?)", [a, boardID, node.id]) }
             if let target = node.targetItemID, target != boardID {
                 try db.run("INSERT OR IGNORE INTO links(source_item_id, owner_id, target_item_id) VALUES(?,?,?)", [boardID, node.id, target])
@@ -272,6 +290,9 @@ extension Store {
         for raw in change.upsertEdges {
             let edge = Validation.sanitizeEdge(raw)
             guard edge.from != edge.to else { throw StorageError("invalid_argument", "A connection needs two different cards.") }
+            if let owner = try db.first("SELECT item_id FROM edges WHERE id = ?", [edge.id], { $0.uuid("item_id") }), owner != boardID {
+                throw StorageError("invalid_argument", "A connection ID is already used on another board.")
+            }
             let endpoints = try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ? AND id IN (?, ?)", [boardID, edge.from, edge.to])
             guard endpoints == 2 else { throw StorageError("invalid_argument", "A connection points at a card that is not on this board.") }
             try db.run("""
@@ -353,10 +374,19 @@ extension Store {
             let dirty = dirtyIndexItems
             dirtyIndexItems.removeAll()
             guard !dirty.isEmpty else { return }
-            try? db.transaction {
-                for id in dirty { try? refreshDerived(boardID: id); try reindex(id) }
+            var updated: [UUID] = []
+            for id in dirty {
+                do {
+                    try db.transaction {
+                        if item(id)?.kind == .board { try refreshDerived(boardID: id) }
+                        try reindex(id)
+                    }
+                    updated.append(id)
+                } catch {
+                    dirtyIndexItems.insert(id)
+                }
             }
-            notify([.items], items: Array(dirty))
+            if !updated.isEmpty { notify([.items], items: updated) }
         }
     }
 
