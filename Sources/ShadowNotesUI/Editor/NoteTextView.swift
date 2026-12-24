@@ -18,6 +18,12 @@ public protocol NoteTextViewHost: AnyObject {
     func aspect(forAttachment id: UUID) -> CGFloat?
     func open(link: URL)
     func title(forItem id: UUID) -> String?
+    /// Moves keyboard focus to the note's title field.
+    func focusTitle()
+}
+
+public extension NoteTextViewHost {
+    func focusTitle() {}
 }
 
 /// Draws list markers, checkboxes and quote bars in the paragraph's indent area.
@@ -668,7 +674,38 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         }
     }
 
+    // MARK: - Accessibility
+
+    /// Embedded blocks are ordinary subviews laid over their attachment characters. A text view reports no children of
+    /// its own, so without this VoiceOver could not reach an image, table, code block or player inside a note.
+    public override func accessibilityChildren() -> [Any]? {
+        let embeds = overlays.values.sorted { $0.frame.minY < $1.frame.minY }
+        return (super.accessibilityChildren() ?? []) + NSAccessibility.unignoredChildren(from: embeds)
+    }
+
+    public override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        if let window {
+            let local = convert(window.convertPoint(fromScreen: point), from: nil)
+            for view in subviews.reversed() where !view.isHidden && view.frame.contains(local) {
+                if let hit = view.accessibilityHitTest(point) { return hit }
+            }
+        }
+        return super.accessibilityHitTest(point)
+    }
+
     // MARK: - Keyboard
+
+    /// Up arrow on the first line continues into the title, so the whole note is reachable without the mouse.
+    public override func moveUp(_ sender: Any?) {
+        let selection = selectedRange()
+        if selection.length == 0, let layout = layoutManager, let storage = textStorage, storage.length > 0 {
+            let glyph = layout.glyphIndexForCharacter(at: min(selection.location, storage.length - 1))
+            var firstLine = NSRange()
+            layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &firstLine)
+            if firstLine.location == 0 { host?.focusTitle(); return }
+        }
+        super.moveUp(sender)
+    }
 
     public override func insertText(_ insertString: Any, replacementRange: NSRange) {
         let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string ?? ""

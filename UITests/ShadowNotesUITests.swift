@@ -8,10 +8,7 @@ final class ShadowNotesUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         workspace = FileManager.default.temporaryDirectory.appendingPathComponent("ShadowNotesUITest-\(UUID().uuidString)")
-        app = XCUIApplication()
-        app.launchEnvironment["SHADOWNOTES_WORKSPACE"] = workspace.path
-        app.launchArguments += ["-welcomeDismissed", "YES", "-showMenuBarIcon", "NO", "-ApplePersistenceIgnoreState", "YES"]
-        app.launch()
+        app = launch()
     }
 
     override func tearDownWithError() throws {
@@ -19,49 +16,86 @@ final class ShadowNotesUITests: XCTestCase {
         try? FileManager.default.removeItem(at: workspace)
     }
 
+    private func launch() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["SHADOWNOTES_WORKSPACE"] = workspace.path
+        app.launchArguments += ["-welcomeDismissed", "YES", "-showMenuBarIcon", "NO", "-agentsEnabled", "NO", "-ApplePersistenceIgnoreState", "YES"]
+        app.launch()
+        app.activate()
+        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 20), "The main window should open")
+        return app
+    }
+
+    /// Finds an element by its spoken name, whatever control type the system reports.
+    private func named(_ name: String) -> XCUIElement { app.descendants(matching: .any)[name].firstMatch }
+    private func containing(_ text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@ OR value CONTAINS %@", text, text, text)).firstMatch
+    }
+    private var body: XCUIElement { app.textViews["Note body"] }
+
     func testFirstLaunchOpensEditableNote() throws {
-        let window = app.windows.firstMatch
-        XCTAssertTrue(window.waitForExistence(timeout: 15))
-        let body = app.textViews["Note body"]
         XCTAssertTrue(body.waitForExistence(timeout: 10), "First launch should open straight into a note")
         body.click()
         body.typeText("Hello from the UI test")
         XCTAssertTrue((body.value as? String ?? "").contains("Hello from the UI test"))
     }
 
-    func testCreateNoteTypeAndFindItBySearch() throws {
-        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 15))
+    func testCreateNoteFindItBySearchAndKeepItAfterRelaunch() throws {
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
         app.typeKey("n", modifierFlags: .command)
-        let title = app.textFields["Note title"]
+        let title = named("Note title")
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         title.click()
-        title.typeText("Quarterly zebra plan\n")
-        let body = app.textViews["Note body"]
-        body.typeText("Stripes and savannah logistics.")
-        sleep(2)   // autosave debounce
+        title.typeText("Quarterly zebra plan\r")
+        body.click()
+        body.typeText("# Stripes\r- savannah logistics\rsecond item")
+        // The system may capitalise the first word of a line (a Keyboard setting on this Mac), so compare without case.
+        XCTAssertTrue((body.value as? String ?? "").lowercased().contains("savannah logistics"))
+        XCTAssertFalse((body.value as? String ?? "").contains("# "), "the heading shortcut should be applied, not left as text")
+        XCTAssertTrue(containing("Saved").waitForExistence(timeout: 6))
+
         app.typeKey("f", modifierFlags: [.command, .option])
         let search = app.textFields["Search all notes"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.typeText("savannah")
         XCTAssertTrue(app.staticTexts["1 result"].waitForExistence(timeout: 8))
+
+        app.terminate()
+        app = launch()
+        XCTAssertTrue(containing("Quarterly zebra plan").waitForExistence(timeout: 10), "The note should survive a relaunch")
     }
 
     func testNewBoardFromTemplate() throws {
-        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 15))
         app.typeKey("n", modifierFlags: [.command, .option])
-        let create = app.buttons["Create"]
-        XCTAssertTrue(create.waitForExistence(timeout: 5))
-        app.buttons.containing(NSPredicate(format: "label CONTAINS 'Mind Map'")).firstMatch.click()
-        create.click()
-        XCTAssertTrue(app.staticTexts["Mind Map"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Create"].waitForExistence(timeout: 5))
+        app.buttons.matching(NSPredicate(format: "label CONTAINS 'Mind Map'")).firstMatch.click()
+        app.buttons["Create"].click()
+        XCTAssertTrue(named("Card color").waitForExistence(timeout: 8), "The board workspace should open")
+        XCTAssertTrue(named("Arrange").exists)
     }
 
     func testSettingsShowsConnectedAgents() throws {
-        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 15))
         app.typeKey(",", modifierFlags: .command)
         let tab = app.buttons["Connected Agents"]
         XCTAssertTrue(tab.waitForExistence(timeout: 8))
         tab.click()
-        XCTAssertTrue(app.buttons.containing(NSPredicate(format: "label CONTAINS 'Add Agent'")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.menuButtons["Add Agent…"].waitForExistence(timeout: 5))
+        XCTAssertFalse(containing("Verified and connected").exists)
+    }
+
+    func testMoveToTrashAndUndo() throws {
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        body.click()
+        body.typeText("Disposable thought")
+        app.typeKey(.delete, modifierFlags: .command)
+        XCTAssertFalse(app.buttons["Undo"].waitForExistence(timeout: 1), "⌘⌫ while typing must edit the text, not trash the note")
+        XCTAssertFalse((body.value as? String ?? "").contains("Disposable"))
+        body.typeText("Second thought")
+        app.menuBars.menuBarItems["Item"].click()
+        app.menuBars.menuItems["Move to Trash"].click()
+        let undo = app.buttons["Undo"]
+        XCTAssertTrue(undo.waitForExistence(timeout: 5))
+        undo.click()
+        XCTAssertFalse(undo.waitForExistence(timeout: 1))
     }
 }

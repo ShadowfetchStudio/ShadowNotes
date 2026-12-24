@@ -98,7 +98,7 @@ struct EmbedMenuItems: View {
 struct EmbedMoreButton: View {
     @ObservedObject var model: EmbedModel
     var body: some View {
-        Menu { EmbedMenuItems(model: model) } label: { Image(systemName: "ellipsis.circle").foregroundStyle(Theme.secondaryInk) }
+        Menu { EmbedMenuItems(model: model) } label: { Label("Options", systemImage: "ellipsis.circle").labelStyle(.iconOnly).foregroundStyle(Theme.secondaryInk) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .help("Options for this item").accessibilityLabel("Options")
     }
@@ -308,12 +308,12 @@ struct PDFEmbed: View {
                 Text(model.attachment?.filename ?? "PDF").font(.system(size: 12.5, weight: .medium)).lineLimit(1)
                 Spacer()
                 if controller.pageCount > 0 {
-                    Button { controller.go(-1) } label: { Image(systemName: "chevron.up") }.help("Previous page").disabled(controller.page <= 1)
+                    Button { controller.go(-1) } label: { Label("Previous page", systemImage: "chevron.up").labelStyle(.iconOnly) }.help("Previous page").disabled(controller.page <= 1)
                     Text("\(controller.page) of \(controller.pageCount)").font(.system(size: 11.5).monospacedDigit()).foregroundStyle(Theme.secondaryInk)
                         .accessibilityLabel("Page \(controller.page) of \(controller.pageCount)")
-                    Button { controller.go(1) } label: { Image(systemName: "chevron.down") }.help("Next page").disabled(controller.page >= controller.pageCount)
-                    Button { controller.zoom(1 / 1.2) } label: { Image(systemName: "minus.magnifyingglass") }.help("Zoom out")
-                    Button { controller.zoom(1.2) } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom in")
+                    Button { controller.go(1) } label: { Label("Next page", systemImage: "chevron.down").labelStyle(.iconOnly) }.help("Next page").disabled(controller.page >= controller.pageCount)
+                    Button { controller.zoom(1 / 1.2) } label: { Label("Zoom out", systemImage: "minus.magnifyingglass").labelStyle(.iconOnly) }.help("Zoom out")
+                    Button { controller.zoom(1.2) } label: { Label("Zoom in", systemImage: "plus.magnifyingglass").labelStyle(.iconOnly) }.help("Zoom in")
                 }
                 EmbedMoreButton(model: model)
             }
@@ -507,7 +507,7 @@ struct TableEmbed: View {
                     Button("Remove Last Column") { model.update("Remove Column") { b in if columns > 1 { b.table = b.table.map { Array($0.dropLast()) } } } }.disabled(columns <= 1)
                     Divider()
                     Button("Remove Table", role: .destructive) { model.remove() }
-                } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Table options")
+                } label: { Label("Table options", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Table options")
                 Spacer()
             }
             .buttonStyle(.borderless).font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).frame(height: 22)

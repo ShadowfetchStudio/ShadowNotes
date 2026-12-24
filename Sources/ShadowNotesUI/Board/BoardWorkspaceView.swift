@@ -93,7 +93,7 @@ private struct BoardToolbar: View {
                         Label { Text(BoardPalette.label(key)) } icon: { Image(nsImage: BoardCanvasNSView.swatch(key)) }
                     }
                 }
-            } label: { Image(systemName: "paintpalette") }
+            } label: { Label("Card color", systemImage: "paintpalette").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .disabled(model.selection.isEmpty)
                 .help("Card color").accessibilityLabel("Card color")
@@ -103,13 +103,13 @@ private struct BoardToolbar: View {
                 Section("Align") { item(.alignLeft); item(.alignCenterX); item(.alignRight); item(.alignTop); item(.alignCenterY); item(.alignBottom) }
                 Section("Distribute") { item(.distributeH); item(.distributeV) }
                 Section("Order") { item(.bringToFront); item(.sendToBack) }
-            } label: { Image(systemName: "square.grid.3x3.square") }
+            } label: { Label("Arrange", systemImage: "square.grid.3x3.square").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help("Arrange").accessibilityLabel("Arrange")
 
             Menu {
                 item(.noteFromSelection); item(.tasksFromSelection)
-            } label: { Image(systemName: "doc.badge.plus") }
+            } label: { Label("Create note from selection", systemImage: "doc.badge.plus").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .disabled(model.selection.isEmpty)
                 .help("Turn the selected cards into a note").accessibilityLabel("Create note from selection")
@@ -121,7 +121,7 @@ private struct BoardToolbar: View {
             Menu {
                 Toggle("Show Grid", isOn: $model.showGrid)
                 Toggle("Snap to Grid", isOn: $model.snapToGrid)
-            } label: { Image(systemName: "grid") }
+            } label: { Label("Grid options", systemImage: "grid").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help("Grid").accessibilityLabel("Grid options")
             separator
@@ -144,7 +144,7 @@ private struct BoardToolbar: View {
                 item(.exportPNG); item(.exportPDF)
                 Divider()
                 item(.exportMarkdown); item(.exportJSON)
-            } label: { Image(systemName: "square.and.arrow.up") }
+            } label: { Label("Export board", systemImage: "square.and.arrow.up").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help("Export").accessibilityLabel("Export board")
         }

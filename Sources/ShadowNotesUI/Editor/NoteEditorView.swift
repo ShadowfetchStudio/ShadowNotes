@@ -94,7 +94,8 @@ extension NoteEditorModel {
             focusBody()
             let item = NSMenuItem(); item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
             textView.performFindPanelAction(item)
-        case .focusTitle, .link: break
+        case .focusTitle: focusTitle()
+        case .link: break
         }
     }
 }
@@ -105,7 +106,7 @@ private struct EditorScrollView: NSViewRepresentable {
     @ObservedObject var model: NoteEditorModel
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = EditorNSScrollView()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -118,10 +119,24 @@ private struct EditorScrollView: NSViewRepresentable {
         header.sizingOptions = []
         textView.headerView = header
         textView.setHeaderContentHeight(96)
+        // The header scrolls with the text, so it lives inside the text view; to assistive technology it is presented as
+        // what it is to a reader: the title, details and tags that come before the note's text.
+        header.setAccessibilityParent(scroll)
         return scroll
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {}
+}
+
+/// Lists the note header ahead of the text area, so VoiceOver reads title, details, tags and then the body.
+private final class EditorNSScrollView: NSScrollView {
+    override func accessibilityChildren() -> [Any]? {
+        var children = super.accessibilityChildren() ?? []
+        if let header = (documentView as? NoteTextView)?.headerView {
+            children.insert(contentsOf: NSAccessibility.unignoredChildren(from: [header]), at: 0)
+        }
+        return children
+    }
 }
 
 // MARK: - Header (title, details, tags)
@@ -136,6 +151,7 @@ struct NoteHeaderView: View {
     @State private var newTag = ""
     @State private var addingTag = false
     @FocusState private var tagFocused: Bool
+    @FocusState private var titleFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -144,7 +160,10 @@ struct NoteHeaderView: View {
                 .font(Theme.titleFont)
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1...4)
+                .focused($titleFocused)
                 .onSubmit { model.focusBody() }
+                .onKeyPress(.tab) { model.focusBody(); return .handled }
+                .onChange(of: model.titleFocusRequest) { _, _ in titleFocused = true }
                 .disabled(model.item?.trashedAt != nil)
                 .accessibilityLabel("Note title")
             HStack(spacing: 6) {
@@ -306,7 +325,7 @@ private struct FormatBar: View {
                 Button("Export as Plain Text…") { NoteExporter.exportText(model, format: .plainText) }
                 Divider()
                 Button("Print…") { NoteExporter.print(model) }
-            } label: { Image(systemName: "square.and.arrow.up").font(.system(size: 13)) }
+            } label: { Label("Export", systemImage: "square.and.arrow.up").labelStyle(.iconOnly).font(.system(size: 13)) }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28)
             .help("Export or print this note").accessibilityLabel("Export")
         }

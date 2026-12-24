@@ -415,7 +415,7 @@ struct ItemListView: View {
                 }
                 Menu {
                     Picker("Sort By", selection: $model.sort) { ForEach(ItemSort.allCases, id: \.self) { Text($0.label).tag($0) } }.pickerStyle(.inline)
-                } label: { Image(systemName: "arrow.up.arrow.down") }
+                } label: { Label("Sort", systemImage: "arrow.up.arrow.down").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Sort").accessibilityLabel("Sort")
                 .disabled(model.isSearching)
                 Button { model.viewMode = model.viewMode == .list ? .grid : .list } label: {
@@ -827,7 +827,7 @@ struct ShortcutsView: View {
     static let groups: [(String, [(String, String)])] = [
         ("Everywhere", [("⌘N", "New note"), ("⌥⌘N", "New board"), ("⇧⌘N", "New notebook"), ("⌃⌘N", "Quick capture"), ("⌥⌘F", "Search all notes"),
                         ("⌃⌘S", "Show or hide the sidebar"), ("⌘,", "Settings"), ("⇧⌘A", "Agent suggestions"), ("⌘/", "This list")]),
-        ("Notes", [("⌘F", "Find in this note"), ("⌘B  ⌘I  ⌘U", "Bold, italic, underline"), ("⇧⌘H", "Highlight"), ("⌘K", "Add link"),
+        ("Notes", [("⇧⌘T", "Edit the title (or ↑ from the first line)"), ("⌘F", "Find in this note"), ("⌘B  ⌘I  ⌘U", "Bold, italic, underline"), ("⇧⌘H", "Highlight"), ("⌘K", "Add link"),
                    ("⌥⌘1 – 3", "Headings"), ("⌥⌘0", "Plain text"), ("⇧⌘7  ⇧⌘8", "Numbered, bulleted list"), ("⇧⌘L", "Checklist"),
                    ("⇥  ⇧⇥", "Indent, outdent list item"), ("#, -, 1., [ ], >  then Space", "Start a heading, list, checklist or quote"), ("⇧⌘K", "Add files")]),
         ("Boards", [("Double-click", "New card"), ("⌘-scroll or pinch", "Zoom"), ("Space-drag or scroll", "Pan"), ("⌘1", "Zoom to fit"), ("⌘0", "Actual size"), ("↩", "New card, or edit the selected one"), ("⇥", "Select the next card"), ("Arrow keys", "Move the selection"),

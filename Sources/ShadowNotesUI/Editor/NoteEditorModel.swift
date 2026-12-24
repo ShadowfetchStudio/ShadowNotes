@@ -19,6 +19,8 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     @Published public var item: ItemSummary?
     @Published public var saveState: SaveState = .saved
     @Published public var selectionTick = 0
+    /// Bumped to ask the header to take keyboard focus in the title field.
+    @Published public var titleFocusRequest = 0
     @Published public var missing = false
     @Published public var wordCount = 0
 
@@ -44,7 +46,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
             MainActor.assumeIsolated { self?.storeChanged(change) }
         })
         observers.append(center.addObserver(forName: .noteSelectionDidChange, object: textView, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.selectionTick &+= 1 }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.selectionTick &+= 1 } }
         })
         observers.append(center.addObserver(forName: .flushEditors, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.flush() }
@@ -248,6 +250,11 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     }
 
     public func focusBody() { textView.window?.makeFirstResponder(textView) }
+    public func focusTitle() {
+        guard item?.trashedAt == nil else { return }
+        textView.scrollToBeginningOfDocument(nil)
+        titleFocusRequest &+= 1
+    }
 }
 
 public extension Notification.Name {

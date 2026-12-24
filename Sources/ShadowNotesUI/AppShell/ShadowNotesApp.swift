@@ -188,8 +188,15 @@ struct ShadowNotesCommands: Commands {
             Button("Favorite") { send(.toggleFavorite) }.keyboardShortcut("d", modifiers: [.command, .shift])
             Button("Pin to Top") { send(.togglePinned) }
             Button("Duplicate") { send(.duplicate) }
+            Button("Edit Title") { EditorCommand.focusTitle.post() }.keyboardShortcut("t", modifiers: [.command, .shift])
             Divider()
-            Button("Move to Trash") { send(.moveToTrash) }.keyboardShortcut(.delete, modifiers: .command)
+            Button("Move to Trash") {
+                // While text is being edited, ⌘⌫ keeps its standard meaning: delete to the start of the line.
+                let usedKeyboard = NSApp.currentEvent?.type == .keyDown
+                if usedKeyboard, let text = NSApp.keyWindow?.firstResponder as? NSTextView, text.isEditable {
+                    text.deleteToBeginningOfLine(nil)
+                } else { send(.moveToTrash) }
+            }.keyboardShortcut(.delete, modifiers: .command)
         }
         CommandMenu("Format") {
             inline("Bold", #selector(NoteTextView.snToggleBold(_:)), "b")
