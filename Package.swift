@@ -38,6 +38,8 @@ let package = Package(
         .executableTarget(name: "shadownotes-agent", dependencies: ["ShadowNotesAgentProtocol"]),
         // Development/test host: runs the agent bridge without the GUI. Not shipped in the app bundle.
         .executableTarget(name: "shadownotes-devhost", dependencies: ["ShadowNotesCore", "ShadowNotesStorage", "ShadowNotesAgentService"]),
+        // Development tool: builds synthetic demo and benchmark workspaces and prints measured timings. Not shipped.
+        .executableTarget(name: "shadownotes-fixtures", dependencies: ["ShadowNotesCore", "ShadowNotesStorage"]),
         .testTarget(name: "CoreTests", dependencies: ["ShadowNotesCore"]),
         .testTarget(name: "StorageTests", dependencies: ["ShadowNotesCore", "ShadowNotesStorage", "ShadowNotesMedia"]),
         .testTarget(

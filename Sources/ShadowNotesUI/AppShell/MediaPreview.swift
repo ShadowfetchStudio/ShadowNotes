@@ -67,7 +67,9 @@ struct MediaPreviewView: View {
                     if let player { PlayerViewRepresentable(player: player, isVideo: a.category == .video) }
                     else { ProgressView() }
                 }
-                .onAppear { if player == nil { player = AVPlayer(url: url) } }   // not started until the user presses play
+                .onAppear {   // not started until the user presses play
+                    if player == nil { player = AVPlayer(playerItem: AVPlayerItem(asset: MediaAsset.make(for: a, at: url))) }
+                }
             case .text:
                 ScrollView {
                     Text(text ?? "").font(.system(size: 12.5, design: .monospaced)).textSelection(.enabled)

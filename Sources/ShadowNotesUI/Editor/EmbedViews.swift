@@ -220,11 +220,13 @@ struct PlayerEmbed: View {
                     switch state {
                     case .missing: MissingFileView(model: model)
                     case .unplayable:
-                        VStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle").font(.title2)
-                            Text("This \(isVideo ? "video" : "audio") uses a format this Mac can't play.").font(.system(size: 12.5))
+                        let layout = isVideo ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 10))
+                        layout {
+                            Image(systemName: "exclamationmark.triangle").font(isVideo ? .title2 : .body).accessibilityHidden(true)
+                            Text("This \(isVideo ? "video" : "audio") uses a format this Mac can't play.").font(.system(size: 12.5)).lineLimit(2)
+                            if !isVideo { Spacer(minLength: 8) }
                             if let a = model.attachment { Button("Show in Finder") { model.services.reveal(a) } }
-                        }.foregroundStyle(isVideo ? Color.white : Theme.ink).padding()
+                        }.foregroundStyle(isVideo ? Color.white : Theme.ink).padding(.horizontal, 14).padding(.vertical, isVideo ? 14 : 0)
                     case .idle:
                         if let player {
                             PlayerViewRepresentable(player: player, isVideo: isVideo).clipShape(RoundedRectangle(cornerRadius: 8))
@@ -265,7 +267,7 @@ struct PlayerEmbed: View {
 
     private func prepare() async {
         guard let a = model.attachment, let url = model.services.store.resolve(a).url else { state = .missing; return }
-        let info = await MediaInspector.inspect(url: url, category: a.category)
+        let info = await MediaInspector.inspect(a, at: url)
         if !info.isPlayable { state = .unplayable; return }
         state = .idle
         if a.category == .video { poster = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1280) }
@@ -273,7 +275,7 @@ struct PlayerEmbed: View {
 
     private func start() {
         guard let a = model.attachment, let url = model.services.store.resolve(a).url else { state = .missing; return }
-        let p = AVPlayer(url: url)
+        let p = AVPlayer(playerItem: AVPlayerItem(asset: MediaAsset.make(for: a, at: url)))
         player = p
         p.play()
     }

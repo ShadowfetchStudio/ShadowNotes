@@ -101,8 +101,8 @@ public struct AgentInboxButton: View {
                 if services.pendingProposals > 0 { Text("\(services.pendingProposals)").font(.system(size: 11, weight: .semibold).monospacedDigit()) }
             }
         }
-        .help(services.pendingProposals == 0 ? "Agent Inbox" : "Agent Inbox: \(services.pendingProposals) waiting")
-        .accessibilityLabel(services.pendingProposals == 0 ? "Agent Inbox, nothing waiting" : "Agent Inbox, \(services.pendingProposals) waiting")
+        .help(services.pendingProposals == 0 ? "Agent Suggestions (⇧⌘A)" : "Agent Suggestions: \(services.pendingProposals) waiting for review (⇧⌘A)")
+        .accessibilityLabel(services.pendingProposals == 0 ? "Agent Suggestions, nothing waiting" : "Agent Suggestions, \(services.pendingProposals) waiting")
     }
 }
 

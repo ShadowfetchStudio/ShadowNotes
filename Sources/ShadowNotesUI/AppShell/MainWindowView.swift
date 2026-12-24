@@ -74,20 +74,10 @@ private struct MainWindowContent: View {
                     .help("New Note (⌘N)")
                 Button { model.showTemplateChooser = true } label: { Label("New Board", systemImage: "rectangle.3.group") }
                     .help("New Board (⌥⌘N)")
-                Button { openWindow(id: "agent-inbox") } label: {
-                    Label(services.pendingProposals > 0 ? "Agent Suggestions, \(services.pendingProposals) waiting" : "Agent Suggestions",
-                          systemImage: services.pendingProposals > 0 ? "tray.full" : "tray")
-                }
-                .help(services.pendingProposals > 0 ? "\(services.pendingProposals) agent suggestion\(services.pendingProposals == 1 ? "" : "s") waiting for review" : "Agent Suggestions")
-                .overlay(alignment: .topTrailing) {
-                    if services.pendingProposals > 0 {
-                        Text("\(services.pendingProposals)").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
-                            .padding(.horizontal, 4).padding(.vertical, 1).background(Capsule().fill(Theme.accent)).offset(x: 6, y: -4)
-                            .accessibilityHidden(true)
-                    }
-                }
+                AgentInboxButton { openWindow(id: "agent-inbox") }
             }
         }
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .overlay(alignment: .top) { BannerView().padding(.top, 8) }
         .overlay(alignment: .bottomTrailing) {
             VStack(alignment: .trailing, spacing: 10) {

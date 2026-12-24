@@ -299,11 +299,13 @@ extension Store {
         notify([.attachments])
     }
 
+    /// Files whose text has not been read yet. Text files and PDFs come before images: they take milliseconds, while the
+    /// system can need minutes to prepare its text recognizer the first time an app uses it.
     public func attachmentsNeedingText(limit: Int = 50) -> [Attachment] {
         sync {
             (try? db.query("""
                 SELECT * FROM attachments WHERE text_status = 'none' AND category IN ('image', 'pdf', 'text')
-                AND id IN (SELECT attachment_id FROM attachment_refs) ORDER BY created_at LIMIT \(limit)
+                AND id IN (SELECT attachment_id FROM attachment_refs) ORDER BY category = 'image', created_at LIMIT \(limit)
                 """) { Self.attachment($0) }) ?? []
         }
     }

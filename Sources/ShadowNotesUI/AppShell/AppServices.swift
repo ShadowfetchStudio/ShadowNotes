@@ -174,7 +174,7 @@ public final class AppServices: ObservableObject {
                         Task { @MainActor in self?.update(job.id) { $0.progress = p } }
                     }, isCancelled: { cancel.value })
                     if let url = store.resolve(a).url, a.category == .video || a.category == .audio || a.category == .image {
-                        let info = await MediaInspector.inspect(url: url, category: a.category)
+                        let info = await MediaInspector.inspect(a, at: url)
                         store.updateAttachmentMetadata(a.id, pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight, duration: info.duration)
                     }
                     return .success(store.attachment(a.id) ?? a)

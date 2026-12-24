@@ -169,6 +169,26 @@ final class BlockTextConverterTests: XCTestCase {
         XCTAssertLessThan(loaded, 3.0)
         XCTAssertLessThan(extracted, 1.5)
     }
+
+    func testQuoteBarCoversEveryWrappedLine() throws {
+        let view = hostedView()
+        let long = String(repeating: "The lamp does not hurry, and still the whole coast is lit. ", count: 6)
+        view.setBlocks([ContentBlock(.paragraph, "Before"), ContentBlock(.quote, long), ContentBlock(.paragraph, "After")])
+        let layout = try XCTUnwrap(view.layoutManager as? NoteLayoutManager), container = try XCTUnwrap(view.textContainer)
+        layout.ensureLayout(for: container)
+        let quote = (view.string as NSString).range(of: long)
+        let glyphs = layout.glyphRange(forCharacterRange: quote, actualCharacterRange: nil)
+        var lines = 0
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { _, _, _, _, _ in lines += 1 }
+        XCTAssertGreaterThan(lines, 2, "the sample should wrap")
+        let font = try XCTUnwrap(view.textStorage?.attribute(.font, at: quote.location, effectiveRange: nil) as? NSFont)
+        let bar = layout.quoteBarRect(forGlyphs: glyphs)
+        let first = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+        let last = layout.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+        XCTAssertGreaterThanOrEqual(bar.height, CGFloat(lines) * (font.ascender - font.descender) * 0.95)
+        XCTAssertGreaterThanOrEqual(bar.minY, first.minY - 1)
+        XCTAssertLessThanOrEqual(bar.maxY, last.maxY + 1)
+    }
 }
 
 @MainActor

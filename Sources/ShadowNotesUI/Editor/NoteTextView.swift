@@ -49,11 +49,8 @@ final class NoteLayoutManager: NSLayoutManager {
             let baseline = origin.y + firstLine.minY + (style?.paragraphSpacingBefore ?? 0)
             switch kind {
             case .quote:
-                var container = textContainers[0]
-                let box = boundingRect(forGlyphRange: glyphs, in: container)
-                _ = container; container = textContainers[0]
                 Theme.NS.gold.withAlphaComponent(0.8).setFill()
-                NSBezierPath(roundedRect: NSRect(x: origin.x + 6, y: origin.y + box.minY + 1, width: 3, height: max(box.height - (style?.paragraphSpacing ?? 0) - 2, 8)), xRadius: 1.5, yRadius: 1.5).fill()
+                NSBezierPath(roundedRect: quoteBarRect(forGlyphs: glyphs).offsetBy(dx: origin.x, dy: origin.y), xRadius: 1.5, yRadius: 1.5).fill()
             case .bullet:
                 let indent = attrs[.snIndent] as? Int ?? 0
                 let d: CGFloat = 5.5
@@ -84,6 +81,20 @@ final class NoteLayoutManager: NSLayoutManager {
             default: break
             }
         }
+    }
+
+    /// The bar beside a quote, in container coordinates: from the top of its first line of text to the bottom of its last.
+    func quoteBarRect(forGlyphs glyphs: NSRange) -> NSRect {
+        var top = CGFloat.greatestFiniteMagnitude, bottom = -CGFloat.greatestFiniteMagnitude
+        enumerateLineFragments(forGlyphRange: glyphs) { [self] line, _, _, range, _ in
+            let index = characterIndexForGlyph(at: range.location)
+            let font = (textStorage?.attribute(.font, at: index, effectiveRange: nil) as? NSFont) ?? Theme.Font.body()
+            let baseline = line.minY + location(forGlyphAt: range.location).y
+            top = min(top, baseline - font.ascender)
+            bottom = max(bottom, baseline - font.descender)
+        }
+        guard bottom > top else { return .zero }
+        return NSRect(x: 6, y: top, width: 3, height: bottom - top)
     }
 
     static func checkboxRect(lineOrigin: NSPoint, headIndent: CGFloat, font: NSFont) -> NSRect {

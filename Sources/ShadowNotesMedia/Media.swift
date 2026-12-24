@@ -8,6 +8,29 @@ import UniformTypeIdentifiers
 import ShadowNotesCore
 import ShadowNotesStorage
 
+/// Builds AVFoundation assets for files kept in the notebook.
+public enum MediaAsset {
+    private static let playableMIMETypes = Set(AVURLAsset.audiovisualMIMETypes())
+
+    /// AVFoundation works out a file's format from its name. Files copied into the notebook are stored under their content
+    /// hash with no extension, so without help every copied recording or clip looks unplayable. The type recorded at import
+    /// (or, failing that, the original file name) is passed along instead.
+    public static func make(url: URL, contentType: String? = nil, filename: String? = nil) -> AVURLAsset {
+        guard url.pathExtension.isEmpty else { return AVURLAsset(url: url) }
+        var candidates: [String] = []
+        if let contentType, let type = UTType(contentType) { candidates += type.tags[.mimeType] ?? [] }
+        if let ext = filename.map({ ($0 as NSString).pathExtension }), !ext.isEmpty, let type = UTType(filenameExtension: ext) {
+            candidates += type.tags[.mimeType] ?? []
+        }
+        guard let mime = candidates.first(where: playableMIMETypes.contains) else { return AVURLAsset(url: url) }
+        return AVURLAsset(url: url, options: [AVURLAssetOverrideMIMETypeKey: mime])
+    }
+
+    public static func make(for attachment: Attachment, at url: URL) -> AVURLAsset {
+        make(url: url, contentType: attachment.contentType, filename: attachment.filename)
+    }
+}
+
 /// Reads basic facts about a media file (pixel size, duration, playability) without loading it whole.
 public enum MediaInspector {
     public struct Info: Sendable {
@@ -19,7 +42,11 @@ public enum MediaInspector {
         public var hasCaptions: Bool = false
     }
 
-    public static func inspect(url: URL, category: MediaCategory) async -> Info {
+    public static func inspect(_ attachment: Attachment, at url: URL) async -> Info {
+        await inspect(url: url, category: attachment.category, contentType: attachment.contentType, filename: attachment.filename)
+    }
+
+    public static func inspect(url: URL, category: MediaCategory, contentType: String? = nil, filename: String? = nil) async -> Info {
         var info = Info()
         switch category {
         case .image:
@@ -30,7 +57,7 @@ public enum MediaInspector {
                 info.pixelWidth = w; info.pixelHeight = h
             } else { info.isPlayable = false }
         case .video, .audio:
-            let asset = AVURLAsset(url: url)
+            let asset = MediaAsset.make(url: url, contentType: contentType, filename: filename)
             info.isPlayable = (try? await asset.load(.isPlayable)) ?? false
             if let d = try? await asset.load(.duration), d.isNumeric { info.duration = d.seconds }
             if category == .video, let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -79,7 +106,8 @@ public final class ThumbnailService: @unchecked Sendable {
                     memory.setObject(image, forKey: key, cost: maxPixel * maxPixel * 4)
                     continuation.resume(returning: image); return
                 }
-                guard let url = store.resolve(attachment).url, let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel) else {
+                guard let url = store.resolve(attachment).url, let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
+                                                                                   contentType: attachment.contentType, filename: attachment.filename) else {
                     continuation.resume(returning: nil); return
                 }
                 let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
@@ -93,7 +121,7 @@ public final class ThumbnailService: @unchecked Sendable {
         }
     }
 
-    static func render(url: URL, category: MediaCategory, maxPixel: Int) -> CGImage? {
+    static func render(url: URL, category: MediaCategory, maxPixel: Int, contentType: String? = nil, filename: String? = nil) -> CGImage? {
         switch category {
         case .image:
             guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
@@ -101,7 +129,7 @@ public final class ThumbnailService: @unchecked Sendable {
                                             kCGImageSourceThumbnailMaxPixelSize: maxPixel, kCGImageSourceShouldCacheImmediately: true]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         case .video:
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            let generator = AVAssetImageGenerator(asset: MediaAsset.make(url: url, contentType: contentType, filename: filename))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
             let semaphore = DispatchSemaphore(value: 0)
@@ -200,7 +228,7 @@ public final class MediaIndexer: @unchecked Sendable {
                 onProgress?(Progress(remaining: store.attachmentsNeedingText(limit: 500).count, isRunning: true))
                 guard let url = store.resolve(a).url else { store.setExtractedText(nil, status: .failed, for: a.id); continue }
                 if a.pixelWidth == nil, a.category == .image || a.category == .pdf {
-                    let info = await MediaInspector.inspect(url: url, category: a.category)
+                    let info = await MediaInspector.inspect(a, at: url)
                     store.updateAttachmentMetadata(a.id, pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight, duration: info.duration)
                 }
                 if a.category == .image && !recognizesTextInImages { store.setExtractedText(nil, status: .unsupported, for: a.id); continue }
