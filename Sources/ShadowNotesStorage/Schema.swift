@@ -68,6 +68,7 @@ enum Schema {
             item_id UNINDEXED, title, body, tags, attachments,
             tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3 4');
         """,
+        "ALTER TABLE agent_clients ADD COLUMN allows_binary INTEGER NOT NULL DEFAULT 0;",
     ]
 
     static func migrate(_ db: Database) throws {

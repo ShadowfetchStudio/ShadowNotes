@@ -112,7 +112,7 @@ running, `4` token rejected (missing, invalid, revoked, expired), `5` not permit
 | `shadownotes_search` | Read only | Search shared notes and boards: snippets, IDs, match metadata. `query`, `notebookId`, `kind`, `tag`, `limit` (≤50), `cursor`. |
 | `shadownotes_get_note` | Read only | Blocks, Markdown rendering (≤400 KB), `revision`, attachment metadata. `id`, `blockOffset`, `blockLimit`. |
 | `shadownotes_list_attachments` | Read only | Attachment metadata for a shared note or board. `itemId`. No paths. |
-| `shadownotes_read_attachment` | Read only (text) / Propose (bytes) | Extracted text, paged with `offset`/`maxChars` (≤50,000). `binary: true` returns base64, ≤5 MB per call. |
+| `shadownotes_read_attachment` | Read only (text) / Propose plus explicit file downloads (copied bytes only) | Extracted text, paged with `offset`/`maxChars` (≤50,000). `binary: true` returns base64, ≤5 MB per call. |
 | `shadownotes_list_boards` | Read only | Shared boards. `notebookId`, `limit`, `cursor`. |
 | `shadownotes_get_board` | Read only | Cards and connections, paged with `nodeCursor`, `edgeCursor`, `limit` (≤500). |
 | `shadownotes_propose_note` | Propose | New note suggestion: `title`, `markdown` or `blocks`, `notebookId`, `tags`, `rationale`. ≤1 MB. |

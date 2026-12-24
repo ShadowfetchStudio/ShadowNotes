@@ -222,6 +222,7 @@ struct AgentScopeEditor: View {
 
 struct PermissionPicker: View {
     @Binding var permission: AgentPermission
+    @Binding var allowsBinary: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Picker("Permission", selection: $permission) {
@@ -229,6 +230,13 @@ struct PermissionPicker: View {
             }
             .pickerStyle(.radioGroup).labelsHidden()
             Text(permission.explanation).settingsCaption()
+            if permission >= .propose {
+                Toggle("Allow downloads of copied files", isOn: $allowsBinary)
+                Text("The agent can read entire copied files in the shared scope without asking again. Linked originals stay private.").settingsCaption()
+            }
+            Text("All permission levels include extracted text from shared attachments.")
+                .settingsCaption()
+                .onChange(of: permission) { _, value in if value == .readOnly { allowsBinary = false } }
         }
     }
 }
@@ -340,6 +348,7 @@ struct AddAgentWizard: View {
     @State private var step = 0
     @State private var name = ""
     @State private var permission: AgentPermission = .readOnly
+    @State private var allowsBinary = false
     @State private var includesInbox = false
     @State private var notebookIDs: Set<UUID> = []
     @State private var offDevice = true
@@ -406,7 +415,7 @@ struct AddAgentWizard: View {
                 .accessibilityLabel("Agent name")
             Text("A name for you to recognise it by. It appears next to anything this agent suggests.").settingsCaption()
         case 1:
-            PermissionPicker(permission: $permission)
+            PermissionPicker(permission: $permission, allowsBinary: $allowsBinary)
             Text("Whatever you choose, nothing an agent suggests is saved until you accept it, and no agent can delete notes.").settingsCaption()
         case 2:
             Text("Choose what \(name) may search and read. Nothing is shared unless you tick it.").font(.system(size: 13))
@@ -415,6 +424,7 @@ struct AddAgentWizard: View {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 6) {
                 GridRow { Text("Agent").foregroundStyle(Theme.secondaryInk); Text("\(name) (\(preset.displayName))") }
                 GridRow { Text("Permission").foregroundStyle(Theme.secondaryInk); Text(permission.label) }
+                GridRow { Text("File downloads").foregroundStyle(Theme.secondaryInk); Text(allowsBinary && permission >= .propose ? "Allowed" : "Off") }
                 GridRow { Text("Shares").foregroundStyle(Theme.secondaryInk); Text(shareSummary) }
             }
             .font(.system(size: 13))
@@ -441,7 +451,7 @@ struct AddAgentWizard: View {
     private func create() {
         error = nil
         let client = AgentClient(name: name, preset: preset, permission: permission, sendsDataOffDevice: offDevice,
-                                 includesInbox: includesInbox, notebookIDs: Array(notebookIDs))
+                                 includesInbox: includesInbox, allowsBinary: allowsBinary, notebookIDs: Array(notebookIDs))
         do { created = try services.store.createAgentClient(client) }
         catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
     }
@@ -456,6 +466,7 @@ struct AgentDetailView: View {
     @State private var client: AgentClient?
     @State private var name = ""
     @State private var permission: AgentPermission = .readOnly
+    @State private var allowsBinary = false
     @State private var includesInbox = false
     @State private var notebookIDs: Set<UUID> = []
     @State private var activity: [AgentActivity] = []
@@ -478,7 +489,7 @@ struct AgentDetailView: View {
                         }
                         connection(client)
                         if !client.isRevoked {
-                            SettingsGroup(title: "Permission") { PermissionPicker(permission: $permission) }
+                            SettingsGroup(title: "Permission") { PermissionPicker(permission: $permission, allowsBinary: $allowsBinary) }
                             SettingsGroup(title: "What it can read") { AgentScopeEditor(includesInbox: $includesInbox, notebookIDs: $notebookIDs) }
                             if !client.itemIDs.isEmpty {
                                 Text("\(client.itemIDs.count) individually shared item\(client.itemIDs.count == 1 ? "" : "s") also stay shared.").settingsCaption()
@@ -615,14 +626,14 @@ struct AgentDetailView: View {
     }
 
     private func hasEdits(_ c: AgentClient) -> Bool {
-        name.trimmingCharacters(in: .whitespaces) != c.name || permission != c.permission || includesInbox != c.includesInbox || notebookIDs != Set(c.notebookIDs)
+        name.trimmingCharacters(in: .whitespaces) != c.name || permission != c.permission || allowsBinary != c.allowsBinary || includesInbox != c.includesInbox || notebookIDs != Set(c.notebookIDs)
     }
 
     private func load(resetFields: Bool) {
         client = services.store.agentClient(clientID)
         activity = services.store.agentActivity(clientID: clientID, limit: 60)
         if resetFields, let c = client {
-            name = c.name; permission = c.permission; includesInbox = c.includesInbox; notebookIDs = Set(c.notebookIDs)
+            name = c.name; permission = c.permission; allowsBinary = c.allowsBinary; includesInbox = c.includesInbox; notebookIDs = Set(c.notebookIDs)
         }
     }
 
@@ -630,7 +641,7 @@ struct AgentDetailView: View {
         guard var c = services.store.agentClient(clientID) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty { c.name = trimmed }
-        c.permission = permission; c.includesInbox = includesInbox; c.notebookIDs = Array(notebookIDs)
+        c.permission = permission; c.allowsBinary = allowsBinary; c.includesInbox = includesInbox; c.notebookIDs = Array(notebookIDs)
         do { try services.store.updateAgentClient(c); error = nil; load(resetFields: true) }
         catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
     }

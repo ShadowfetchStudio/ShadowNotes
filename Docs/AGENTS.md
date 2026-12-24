@@ -176,3 +176,7 @@ the tunnel has that connection's access. Do not bind the HTTP option to a LAN ad
 - Suggestions already waiting stay in the **Agent Suggestions** window with the agent's name, and you can still accept or reject them.
 - **Activity** shows time, connection, tool and outcome. It never stores search text, titles or note content.
 - Turning off **Let agents on this Mac connect to ShadowNotes** removes the socket and closes the optional HTTP port.
+
+## Attachment access
+
+Every grant includes indexed text in its scope. Raw downloads require Propose or higher and an additional **Allow downloads of copied files** switch. It defaults off, including for pre-upgrade clients. Linked originals are excluded from raw downloads. Save a permission change to apply it. Revocation prevents future requests and cannot recall data already received.

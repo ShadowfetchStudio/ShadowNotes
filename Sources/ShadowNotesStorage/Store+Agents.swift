@@ -38,7 +38,7 @@ extension Store {
                     permission: AgentPermission(rawValue: r.string("permission")) ?? .readOnly, createdAt: r.date("created_at"),
                     expiresAt: r.optDate("expires_at"), revokedAt: r.optDate("revoked_at"), isPaused: r.bool("paused"),
                     lastSeenAt: r.optDate("last_seen_at"), lastHandshakeAt: r.optDate("last_handshake_at"),
-                    lastClientInfo: r.optString("last_client_info"), sendsDataOffDevice: r.bool("off_device"), includesInbox: r.bool("includes_inbox"))
+                    lastClientInfo: r.optString("last_client_info"), sendsDataOffDevice: r.bool("off_device"), includesInbox: r.bool("includes_inbox"), allowsBinary: r.bool("allows_binary"))
     }
 
     func withGrants(_ client: AgentClient) -> AgentClient {
@@ -68,10 +68,10 @@ extension Store {
             let token = Self.randomToken(), salt = UUID().uuidString
             try db.transaction {
                 try db.run("""
-                    INSERT INTO agent_clients(id, name, preset, permission, token_hash, token_salt, created_at, expires_at, paused, off_device, includes_inbox)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    INSERT INTO agent_clients(id, name, preset, permission, token_hash, token_salt, created_at, expires_at, paused, off_device, includes_inbox, allows_binary)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                     """, [client.id, name, client.preset.rawValue, client.permission.rawValue, Self.hash(token: token, salt: salt), salt,
-                          now(), client.expiresAt, client.isPaused, client.sendsDataOffDevice, client.includesInbox])
+                          now(), client.expiresAt, client.isPaused, client.sendsDataOffDevice, client.includesInbox, client.allowsBinary && client.permission >= .propose])
                 try writeGrants(client)
             }
             notify([.agents])
@@ -89,8 +89,8 @@ extension Store {
     public func updateAgentClient(_ client: AgentClient) throws {
         try sync {
             try db.transaction {
-                try db.run("UPDATE agent_clients SET name = ?, permission = ?, paused = ?, expires_at = ?, off_device = ?, includes_inbox = ? WHERE id = ?",
-                           [Validation.cleanTitle(client.name), client.permission.rawValue, client.isPaused, client.expiresAt, client.sendsDataOffDevice, client.includesInbox, client.id])
+                try db.run("UPDATE agent_clients SET name = ?, permission = ?, paused = ?, expires_at = ?, off_device = ?, includes_inbox = ?, allows_binary = ? WHERE id = ?",
+                           [Validation.cleanTitle(client.name), client.permission.rawValue, client.isPaused, client.expiresAt, client.sendsDataOffDevice, client.includesInbox, client.allowsBinary && client.permission >= .propose, client.id])
                 try writeGrants(client)
             }
             notify([.agents])

@@ -58,6 +58,7 @@ public struct AgentClient: Identifiable, Codable, Hashable, Sendable {
     /// Whether the data this client reads may leave this Mac (shown when approving grants).
     public var sendsDataOffDevice: Bool
     /// Grant covers the Inbox.
+    public var allowsBinary: Bool = false
     public var includesInbox: Bool
     public var notebookIDs: [UUID]
     /// Individually shared boards or notes outside granted notebooks.
@@ -66,10 +67,11 @@ public struct AgentClient: Identifiable, Codable, Hashable, Sendable {
     public init(id: UUID = UUID(), name: String, preset: AgentPreset, permission: AgentPermission = .readOnly,
                 createdAt: Date = Date(), expiresAt: Date? = nil, revokedAt: Date? = nil, isPaused: Bool = false,
                 lastSeenAt: Date? = nil, lastHandshakeAt: Date? = nil, lastClientInfo: String? = nil,
-                sendsDataOffDevice: Bool = true, includesInbox: Bool = false, notebookIDs: [UUID] = [], itemIDs: [UUID] = []) {
+                sendsDataOffDevice: Bool = true, includesInbox: Bool = false, allowsBinary: Bool = false, notebookIDs: [UUID] = [], itemIDs: [UUID] = []) {
         self.id = id; self.name = name; self.preset = preset; self.permission = permission
         self.createdAt = createdAt; self.expiresAt = expiresAt; self.revokedAt = revokedAt; self.isPaused = isPaused
         self.lastSeenAt = lastSeenAt; self.lastHandshakeAt = lastHandshakeAt; self.lastClientInfo = lastClientInfo
+        self.allowsBinary = allowsBinary && permission >= .propose
         self.sendsDataOffDevice = sendsDataOffDevice; self.includesInbox = includesInbox
         self.notebookIDs = notebookIDs; self.itemIDs = itemIDs
     }

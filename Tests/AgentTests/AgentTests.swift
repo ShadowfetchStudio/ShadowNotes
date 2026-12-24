@@ -503,7 +503,11 @@ final class AgentServiceTests: AgentTestCase {
         let page = ok(reader, .readAttachment, ["attachmentId": .string(file.id.uuidString), "maxChars": 8])
         XCTAssertEqual(page["text"]?.stringValue, "line one"); XCTAssertEqual(page["nextOffset"]?.intValue, 8)
         XCTAssertEqual(code(reader, .readAttachment, ["attachmentId": .string(file.id.uuidString), "binary": true]), "forbidden", "raw bytes need Propose or higher")
-        let (_, proposer) = try makeClient(.propose, name: "P")
+        let (original, proposer) = try makeClient(.propose, name: "P")
+        XCTAssertEqual(code(proposer, .readAttachment, ["attachmentId": .string(image.id.uuidString), "binary": true]), "forbidden")
+        var granted = original
+        granted.allowsBinary = true
+        try store.updateAgentClient(granted)
         let bytes = ok(proposer, .readAttachment, ["attachmentId": .string(image.id.uuidString), "binary": true])
         XCTAssertEqual(Data(base64Encoded: bytes["dataBase64"]!.stringValue!), Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]))
         // Agents cannot smuggle attachment references into proposed blocks.
@@ -646,7 +650,7 @@ final class BridgeSocketTests: AgentTestCase {
         let bridge = AgentBridge(store: store, appVersion: "test")
         try bridge.start(); defer { bridge.stop() }
         var payload = Data(count: AgentContract.Limits.maxRequestBytes + (1 << 20))
-        payload.withUnsafeMutableBytes { memset($0.baseAddress!, 0x41, $0.count) }
+        _ = payload.withUnsafeMutableBytes { memset($0.baseAddress!, 0x41, $0.count) }
         payload.append(0x0A)
         // The bridge may answer too_large or simply drop the connection once the limit is passed; it must never accept the line.
         if let line = try? SocketClient.roundTrip(payload, socketPath: bridge.socketPath, timeout: 20), let response = try? JSONValue.wireDecoder.decode(AgentResponse.self, from: line) {
