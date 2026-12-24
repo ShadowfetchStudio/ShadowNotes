@@ -117,7 +117,10 @@ private struct MainWindowContent: View {
         columns = savedColumns == "double" ? .doubleColumn : (savedColumns == "detail" ? .detailOnly : .all)
         if let id = UUID(uuidString: savedOpen), let item = services.store.item(id), item.trashedAt == nil { model.open(id) }
         else if let pending = AppLaunch.firstNoteID, services.store.item(pending) != nil { AppLaunch.firstNoteID = nil; model.open(pending) }
-        else if model.openID == nil, let first = model.items.first { model.selection = [first.id] }
+        else if model.openID == nil, let first = model.items.first {
+            let recent = services.store.items(in: .recent, limit: 1).first?.id
+            model.selection = [recent.flatMap { model.displayedIDs.contains($0) ? $0 : nil } ?? first.id]
+        }
     }
 
     private func run(_ command: AppCommand) {

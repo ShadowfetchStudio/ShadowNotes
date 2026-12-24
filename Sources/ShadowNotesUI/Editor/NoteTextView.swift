@@ -231,6 +231,17 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         let clip = scroll.contentView
         clip.scroll(to: NSPoint(x: 0, y: max(0, offset)))
         scroll.reflectScrolledClipView(clip)
+        // AppKit completes its insertion-point reveal after the SwiftUI header
+        // preference callback. Finish initial positioning at the end of layout.
+        let initialSelection = selectedRange()
+        DispatchQueue.main.async { [weak self, weak scroll] in
+            guard let self, let scroll, scroll.documentView === self,
+                  self.selectedRange() == initialSelection, !scroll.inLiveResize,
+                  scroll.contentView.bounds.origin.y < self.headerHeight || offset > 0 else { return }
+            scroll.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, offset)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
     }
 
     public func relayoutHeader() { placeHeader() }

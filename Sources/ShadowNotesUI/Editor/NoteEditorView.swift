@@ -107,6 +107,9 @@ private struct EditorScrollView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = EditorNSScrollView()
+        // The split view already reserves room for the window toolbar.
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets()
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -177,10 +180,13 @@ struct NoteHeaderView: View {
                 if let item = model.item {
                     Text(item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
                     if let name = notebookName(item) { Text("·"); Label(name, systemImage: "book.closed").labelStyle(.titleAndIcon) }
-                    if item.provenance != .human {
+                    if item.provenance == .agent {
                         Text("·")
                         Label(item.sourceName.map { "From \($0)" } ?? "From an agent", systemImage: "sparkles")
                             .help("This note was created from an agent suggestion you accepted.")
+                    } else if item.provenance == .imported {
+                        Text("·")
+                        Label("Imported", systemImage: "square.and.arrow.down")
                     }
                 }
             }
@@ -299,12 +305,25 @@ private struct FormatBar: View {
             .menuStyle(.borderlessButton).fixedSize().help("Paragraph style").accessibilityLabel("Paragraph style")
 
             sep
-            inline(.snBold, "bold", "Bold (⌘B)", "Bold")
-            inline(.snItalic, "italic", "Italic (⌘I)", "Italic")
-            inline(.snUnderline, "underline", "Underline (⌘U)", "Underline")
-            inline(.snStrike, "strikethrough", "Strikethrough", "Strikethrough")
-            inline(.snHighlight, "highlighter", "Highlight (⇧⌘H)", "Highlight")
-            inline(.snCode, "chevron.left.forwardslash.chevron.right", "Inline code", "Code")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    inline(.snBold, "bold", "Bold (⌘B)", "Bold")
+                    inline(.snItalic, "italic", "Italic (⌘I)", "Italic")
+                    inline(.snUnderline, "underline", "Underline (⌘U)", "Underline")
+                    inline(.snStrike, "strikethrough", "Strikethrough", "Strikethrough")
+                    inline(.snHighlight, "highlighter", "Highlight (⇧⌘H)", "Highlight")
+                    inline(.snCode, "chevron.left.forwardslash.chevron.right", "Inline code", "Code")
+                }.fixedSize()
+                Menu {
+                    Button("Bold") { tv.snToggleBold(nil) }
+                    Button("Italic") { tv.snToggleItalic(nil) }
+                    Button("Underline") { tv.snToggleUnderline(nil) }
+                    Button("Strikethrough") { tv.snToggleStrike(nil) }
+                    Button("Highlight") { tv.toggleInline(.snHighlight, actionName: "Highlight") }
+                    Button("Inline Code") { tv.snToggleCode(nil) }
+                } label: { Image(systemName: "textformat") }
+                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Text formatting")
+            }
             BarButton(symbol: "link", help: "Add or edit link (⌘K)", active: { _ = model.selectionTick; return tv.currentLink() != nil }()) {
                 linkText = tv.currentLink() ?? ""; showLink = true
             }
@@ -319,7 +338,7 @@ private struct FormatBar: View {
                 .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
 
             Spacer(minLength: 8)
-            SaveStatusView(state: model.saveState)
+            SaveStatusView(state: model.saveState).lineLimit(1).fixedSize()
             BarButton(symbol: "sparkles", help: "Send to an agent…") { model.flush(); showSend = true }
                 .sheet(isPresented: $showSend) {
                     SendToAgentSheet(title: model.title, itemID: model.noteID, kind: .note, content: { model.selectedPlainText() })
@@ -465,6 +484,16 @@ struct SaveStatusView: View {
         .font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk).labelStyle(.titleAndIcon)
         .padding(.trailing, 6)
         .accessibilityLabel("Save status")
+        .accessibilityValue(statusLabel)
+    }
+
+    private var statusLabel: String {
+        switch state {
+        case .saved: return "Saved"
+        case .saving: return "Saving"
+        case .editing: return "Editing"
+        case .failed: return "Not saved"
+        }
     }
 }
 
