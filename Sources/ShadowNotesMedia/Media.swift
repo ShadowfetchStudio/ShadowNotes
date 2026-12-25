@@ -51,12 +51,15 @@ public enum MediaInspector {
         var info = Info()
         switch category {
         case .image:
-            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+            var sourceOpts: [CFString: Any] = [:]
+            if let contentType, !contentType.isEmpty { sourceOpts[kCGImageSourceTypeIdentifierHint] = contentType }
+            if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts.isEmpty ? nil : sourceOpts as CFDictionary),
                let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
                 var w = props[kCGImagePropertyPixelWidth] as? Int, h = props[kCGImagePropertyPixelHeight] as? Int
                 if let orientation = props[kCGImagePropertyOrientation] as? Int, orientation >= 5 { swap(&w, &h) }
                 info.pixelWidth = w; info.pixelHeight = h
-            } else if contentType == UTType.svg.identifier || (filename?.lowercased().hasSuffix(".svg") == true) {
+            } else if contentType == UTType.svg.identifier || (filename?.lowercased().hasSuffix(".svg") == true)
+                        || (filename?.lowercased().hasSuffix(".eps") == true) {
                 info.isPlayable = true
             } else { info.isPlayable = false }
         case .video, .audio:
@@ -199,7 +202,9 @@ public final class ThumbnailService: @unchecked Sendable {
     static func render(url: URL, category: MediaCategory, maxPixel: Int, contentType: String? = nil, filename: String? = nil) -> CGImage? {
         switch category {
         case .image:
-            if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            var sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let contentType, !contentType.isEmpty { sourceOpts[kCGImageSourceTypeIdentifierHint] = contentType }
+            if let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) {
                 let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                                                 kCGImageSourceThumbnailMaxPixelSize: maxPixel, kCGImageSourceShouldCacheImmediately: true]
                 if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {

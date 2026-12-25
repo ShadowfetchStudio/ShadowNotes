@@ -38,10 +38,30 @@ public enum ContentSniffer {
         if bytes(0, [0xFF, 0xD8, 0xFF]) { return (.jpeg, .image) }
         if ascii(0, "GIF8") { return (.gif, .image) }
         if ascii(0, "BM"), ext == "bmp" { return (.bmp, .image) }
-        if bytes(0, [0x49, 0x49, 0x2A, 0x00]) || bytes(0, [0x4D, 0x4D, 0x00, 0x2A]) { return (.tiff, .image) }
+        if bytes(0, [0x49, 0x49, 0x2A, 0x00]) || bytes(0, [0x4D, 0x4D, 0x00, 0x2A]) {
+            if let t = byExtension, t.conforms(to: .rawImage) { return (t, .image) }
+            return (.tiff, .image)
+        }
         if ascii(0, "8BPS") { return (UTType("com.adobe.photoshop-image") ?? .image, .image) }
         if bytes(0, [0xFF, 0x0A]) || (bytes(0, [0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20])) { return (UTType("public.jpeg-xl") ?? .image, .image) }
+        if bytes(0, [0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20]) || bytes(0, [0xFF, 0x4F, 0xFF, 0x51]) {
+            return (UTType("public.jpeg-2000") ?? .image, .image)
+        }
+        if bytes(0, [0x76, 0x2F, 0x31, 0x01]) { return (UTType("com.ilm.openexr-image") ?? .image, .image) }
+        if ascii(0, "icns") { return (.icns, .image) }
+        if ascii(0, "FUJIFILMCCD-RAW") { return (UTType("com.fuji.raw-image") ?? .rawImage, .image) }
+        if ascii(0, "IIRO") || ascii(0, "IIRS") { return (UTType("com.olympus.raw-image") ?? .rawImage, .image) }
+        if bytes(0, [0x49, 0x49, 0x55, 0x00]) { return (UTType("com.panasonic.raw-image") ?? .rawImage, .image) }
+        if ascii(0, "#?RADIANCE") || ascii(0, "#?RGBE") { return (UTType("public.radiance") ?? .image, .image) }
         if bytes(0, [0x00, 0x00, 0x01, 0x00]), ext == "ico" { return (.ico, .image) }
+        if ["ppm", "pgm", "pbm", "pnm"].contains(ext), header.count >= 3,
+           header[header.startIndex] == 0x50, (0x31...0x36).contains(header[header.startIndex + 1]),
+           [0x09, 0x0A, 0x0D, 0x20].contains(header[header.startIndex + 2]) {
+            return (byExtension ?? .image, .image)
+        }
+        if ext == "tga", header.count >= 18, [1, 2, 3, 9, 10, 11].contains(header[header.startIndex + 2]) {
+            return (UTType("com.truevision.tga-image") ?? .image, .image)
+        }
         if ascii(0, "%PDF") { return (.pdf, .pdf) }
         if ascii(0, "RIFF") {
             if ascii(8, "WEBP") { return (.webP, .image) }
@@ -50,6 +70,7 @@ public enum ContentSniffer {
         }
         if ascii(4, "ftyp") {
             let brand = header.count >= 12 ? String(decoding: header[header.startIndex + 8..<header.startIndex + 12], as: UTF8.self).lowercased() : ""
+            if brand == "crx " { return (UTType("com.canon.cr3-raw-image") ?? .rawImage, .image) }
             let isVideoExt = ["mp4", "mov", "m4v", "3gp", "3g2"].contains(ext)
             if !isVideoExt, ["heic", "heix", "hevc", "mif1", "msf1", "heim", "heis"].contains(brand) { return (.heic, .image) }
             if brand.hasPrefix("avif") { return (UTType("public.avif") ?? .image, .image) }
@@ -76,6 +97,9 @@ public enum ContentSniffer {
             if ext == "svg", let text = String(data: sample, encoding: .utf8),
                text.range(of: "<svg", options: .caseInsensitive) != nil {
                 return (.svg, .image)
+            }
+            if ext == "eps", ascii(0, "%!PS-Adobe") {
+                return (UTType("com.adobe.encapsulated-postscript") ?? .image, .image)
             }
             if let t = byExtension, t.conforms(to: .text) || t.conforms(to: .sourceCode) || t.conforms(to: .json) || t.conforms(to: .xml) { return (t, .text) }
             return (ext == "md" || ext == "markdown" ? (UTType("net.daringfireball.markdown") ?? .plainText) : .plainText, .text)

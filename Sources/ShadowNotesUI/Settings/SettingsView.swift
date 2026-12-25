@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import UniformTypeIdentifiers
 import ShadowNotesCore
 import ShadowNotesStorage
@@ -7,7 +8,7 @@ import ShadowNotesMedia
 
 /// The Settings window: General, Appearance, Storage & Backups, Connected Agents, Privacy.
 public struct SettingsView: View {
-    public enum Tab: String, Hashable { case general, appearance, storage, agents, privacy }
+    public enum Tab: String, Hashable { case general, appearance, pet, storage, agents, privacy }
     @AppStorage("settingsTab") private var tab: String = Tab.general.rawValue
 
     public init() {}
@@ -16,6 +17,7 @@ public struct SettingsView: View {
         TabView(selection: $tab) {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag(Tab.general.rawValue)
             AppearanceSettings().tabItem { Label("Appearance", systemImage: "circle.lefthalf.filled") }.tag(Tab.appearance.rawValue)
+            PetSettings().tabItem { Label("Desktop Pet", systemImage: "pawprint") }.tag(Tab.pet.rawValue)
             StorageSettings().tabItem { Label("Storage & Backups", systemImage: "externaldrive") }.tag(Tab.storage.rawValue)
             AgentsSettings().tabItem { Label("Connected Agents", systemImage: "sparkles") }.tag(Tab.agents.rawValue)
             PrivacySettings().tabItem { Label("Privacy", systemImage: "hand.raised") }.tag(Tab.privacy.rawValue)
@@ -172,6 +174,120 @@ private struct AppearanceSettings: View {
                     .font(.system(size: Theme.Font.bodySize * scale)).foregroundStyle(Theme.ink)
                 Button("Reset to Default") { scale = 1 }.disabled(abs(scale - 1) < 0.01)
             }
+        }
+    }
+}
+
+// MARK: - Desktop Pet
+
+private struct PetSettings: View {
+    @State private var enabled = Preferences.petEnabled
+    @State private var species = PetSpecies(rawValue: Preferences.petSpecies) ?? .cat
+    @State private var palette = PetPalette(rawValue: Preferences.petColor) ?? .obsidian
+    @State private var size = PetSize(rawValue: Preferences.petSize) ?? .medium
+    @State private var speed = PetSpeed(rawValue: Preferences.petSpeed) ?? .normal
+    @State private var name = Preferences.petName
+    @State private var previewFrame = 0
+    @State private var previewState: PetState = .walk
+
+    private let previewTimer = Timer.publish(every: 0.22, on: .main, in: .common).autoconnect()
+
+    private func syncPet() {
+        Preferences.petEnabled = enabled
+        Preferences.petSpecies = species.rawValue
+        Preferences.petColor = palette.rawValue
+        Preferences.petSize = size.rawValue
+        Preferences.petSpeed = speed.rawValue
+        Preferences.petName = name
+        NotificationCenter.default.post(name: .desktopPetConfigDidChange, object: nil)
+    }
+
+    var body: some View {
+        SettingsPane {
+            SettingsGroup(title: "Companion") {
+                HStack(spacing: 16) {
+                    VStack(spacing: 6) {
+                        PetSpriteView(
+                            species: species,
+                            palette: palette,
+                            state: previewState,
+                            frame: previewFrame,
+                            facingRight: true,
+                            size: 64
+                        )
+                        .frame(width: 84, height: 76)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.paper))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.separator))
+                        .onTapGesture {
+                            previewState = .hop
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { previewState = .walk }
+                        }
+                        Text(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Shadow" : name)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle("Show desktop pet along the bottom of the screen", isOn: $enabled)
+                            .onChange(of: enabled) { _, _ in syncPet() }
+                        Text("Your pixel-art companion walks along the bottom edge of your screen. Click it anytime to open ShadowNotes, drag to move it, or right-click for quick actions.")
+                            .settingsCaption()
+                    }
+                }
+            }
+
+            SettingsGroup(title: "Customize") {
+                Picker("Species", selection: $species) {
+                    ForEach(PetSpecies.allCases) { s in Text(s.displayName).tag(s) }
+                }
+                .onChange(of: species) { _, _ in syncPet() }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Color palette").font(.system(size: 12.5))
+                    HStack(spacing: 10) {
+                        ForEach(PetPalette.allCases) { p in
+                            Button {
+                                palette = p
+                                syncPet()
+                            } label: {
+                                Circle()
+                                    .fill(p.swatchColor)
+                                    .frame(width: 24, height: 24)
+                                    .overlay(
+                                        Circle().strokeBorder(palette == p ? Theme.accent : Theme.separator, lineWidth: palette == p ? 2.5 : 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help(p.displayName)
+                            .accessibilityLabel(p.displayName)
+                        }
+                    }
+                }
+
+                Picker("Size", selection: $size) {
+                    ForEach(PetSize.allCases) { s in Text(s.displayName).tag(s) }
+                }
+                .pickerStyle(.segmented).frame(maxWidth: 260)
+                .onChange(of: size) { _, _ in syncPet() }
+
+                Picker("Walk speed", selection: $speed) {
+                    ForEach(PetSpeed.allCases) { s in Text(s.displayName).tag(s) }
+                }
+                .pickerStyle(.segmented).frame(maxWidth: 260)
+                .onChange(of: speed) { _, _ in syncPet() }
+
+                HStack {
+                    Text("Name").font(.system(size: 12.5))
+                    TextField("Shadow", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 200)
+                        .onChange(of: name) { _, _ in syncPet() }
+                }
+            }
+            .disabled(!enabled)
+            .opacity(enabled ? 1 : 0.55)
+        }
+        .onReceive(previewTimer) { _ in
+            previewFrame = (previewFrame + 1) % 4
         }
     }
 }

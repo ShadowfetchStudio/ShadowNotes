@@ -62,11 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { _ in
             MainActor.assumeIsolated { SettingsView.applyAppearance() }
         }
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] == nil && env["SHADOWNOTES_DISABLE_PET"] == nil {
+            MainActor.assumeIsolated { DesktopPetController.shared.reloadFromPreferences() }
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.post(name: .flushEditors, object: nil)
         MainActor.assumeIsolated {
+            DesktopPetController.shared.stop()
             if let services = AppDelegate.activeServices {
                 services.indexer.cancel()
                 services.bridge.stopHTTP()

@@ -257,7 +257,7 @@ public final class AppServices: ObservableObject {
               values.isRegularFile == true, values.isSymbolicLink != true else { return false }
         let ext = url.pathExtension.lowercased()
         switch category {
-        case .image: return ["jpg","jpeg","png","heic","heif","gif","webp","tiff","tif","bmp","avif","svg","psd","jxl","ico","dng"].contains(ext)
+        case .image: return ["jpg","jpeg","png","heic","heif","gif","webp","tiff","tif","bmp","avif","svg","psd","jxl","ico","icns","jp2","j2k","jpf","exr","hdr","tga","ppm","pgm","pbm","pnm","eps","dng","cr2","cr3","nef","arw","orf","rw2","raf","pef","srw"].contains(ext)
         case .video: return ["mov","mp4","m4v","webm","mkv","ts","m2ts"].contains(ext)
         case .audio: return ["wav","mp3","m4a","flac","aiff","aif","ogg","caf"].contains(ext)
         case .pdf: return ext == "pdf"
@@ -372,5 +372,29 @@ public enum Preferences {
     public static var expandedNoteWidth: Bool {
         get { defaults.bool(forKey: "expandedNoteWidth") }
         set { defaults.set(newValue, forKey: "expandedNoteWidth") }
+    }
+    public static var petEnabled: Bool {
+        get { defaults.object(forKey: "petEnabled") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "petEnabled") }
+    }
+    public static var petSpecies: String {
+        get { defaults.string(forKey: "petSpecies") ?? "cat" }
+        set { defaults.set(newValue, forKey: "petSpecies") }
+    }
+    public static var petColor: String {
+        get { defaults.string(forKey: "petColor") ?? "obsidian" }
+        set { defaults.set(newValue, forKey: "petColor") }
+    }
+    public static var petSize: String {
+        get { defaults.string(forKey: "petSize") ?? "medium" }
+        set { defaults.set(newValue, forKey: "petSize") }
+    }
+    public static var petSpeed: String {
+        get { defaults.string(forKey: "petSpeed") ?? "normal" }
+        set { defaults.set(newValue, forKey: "petSpeed") }
+    }
+    public static var petName: String {
+        get { defaults.string(forKey: "petName") ?? "Shadow" }
+        set { defaults.set(newValue, forKey: "petName") }
     }
 }
