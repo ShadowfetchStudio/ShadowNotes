@@ -439,7 +439,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     public var currentKind: BlockKind { paragraphInfo(at: selectedRange().location).kind }
 
     public func setKind(_ kind: BlockKind) {
-        guard kind.isText else { return }
+        guard isEditable, kind.isText else { return }
         if textStorage?.length == 0 {
             typingAttributes = defaultTypingAttributes(kind: kind)
             return
@@ -461,6 +461,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public func changeIndent(by delta: Int) {
+        guard isEditable else { return }
         let paragraphs = selectedParagraphs().filter { ($0.kind == .bullet || $0.kind == .numbered || $0.kind == .task) && $0.range.length > 0 }
         guard let first = paragraphs.first, let last = paragraphs.last else { return }
         let union = NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
@@ -470,6 +471,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public func toggleChecked() {
+        guard isEditable else { return }
         let paragraphs = selectedParagraphs().filter { $0.kind == .task && $0.range.length > 0 }
         guard let first = paragraphs.first, let last = paragraphs.last else { return }
         let union = NSRange(location: first.range.location, length: NSMaxRange(last.range) - first.range.location)
@@ -492,6 +494,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public func toggleInline(_ key: NSAttributedString.Key, actionName: String) {
+        guard isEditable else { return }
         let selection = selectedRange()
         let value = !isInlineActive(key)
         if selection.length == 0 {
@@ -527,6 +530,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
 
     /// Sets or removes a link. With no selection and a non-empty `text`, inserts linked text at the caret.
     public func setLink(_ link: String?, text: String? = nil) {
+        guard isEditable else { return }
         let range = linkTargetRange()
         let safe = Validation.safeLink(link)
         if range.length == 0 {
@@ -578,8 +582,10 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
 
     /// Inserts copied or pasted blocks. A single text block flows into the current paragraph; anything else becomes paragraphs.
     func insertInline(_ blocks: [ContentBlock]) {
-        guard !blocks.isEmpty else { return }
+        guard isEditable, !blocks.isEmpty else { return }
         if blocks.count == 1, blocks[0].kind.isText {
+            undoManager?.beginUndoGrouping()
+            defer { undoManager?.endUndoGrouping() }
             escapeEmbedParagraph()
             let base = sourceAttributes(at: max(selectedRange().location - (selectedRange().location > 0 ? 1 : 0), 0))
             let info = paragraphInfo(at: selectedRange().location)
@@ -607,8 +613,21 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
             }
         } else {
             let fresh = blocks.map { b -> ContentBlock in var c = b; c.id = UUID(); return c }
+            undoManager?.beginUndoGrouping()
+            defer { undoManager?.endUndoGrouping() }
             if selectedRange().length > 0 { replace(selectedRange(), with: NSAttributedString(), actionName: "Paste") }
-            insertBlocks(fresh, actionName: "Paste")
+            let caret = selectedRange().location
+            let info = paragraphInfo(at: caret)
+            if !info.isEmbed, info.contentLength > 0, caret > info.range.location, caret < info.range.location + info.contentLength {
+                // Mid-paragraph paste: split the paragraph at the caret before inserting the pasted blocks.
+                let attrs = BlockTextConverter.paragraphAttributes(kind: info.kind, id: UUID(), checked: info.checked, indent: info.indent)
+                replace(NSRange(location: caret, length: 0), with: NSAttributedString(string: "\n", attributes: attrs), actionName: "Paste", selectAfter: caret)
+                insertBlocks(fresh, at: caret, actionName: "Paste")
+            } else if !info.isEmbed, info.contentLength > 0, caret == info.range.location {
+                insertBlocks(fresh, at: info.range.location, actionName: "Paste")
+            } else {
+                insertBlocks(fresh, actionName: "Paste")
+            }
         }
     }
 
@@ -910,7 +929,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     private func toggleCheckbox(at point: NSPoint) -> Bool {
-        guard let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return false }
+        guard isEditable, let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return false }
         let origin = textContainerOrigin
         let local = NSPoint(x: point.x - origin.x, y: point.y - origin.y)
         let glyph = layout.glyphIndex(for: local, in: container)
@@ -955,6 +974,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     public override func pasteAsPlainText(_ sender: Any?) { pasteContents(of: .general, plainOnly: true) }
 
     private func pasteContents(of pboard: NSPasteboard, plainOnly: Bool) {
+        guard isEditable else { NSSound.beep(); return }
         if !plainOnly, let data = pboard.data(forType: .shadowNotesBlocks), let blocks = try? JSONDecoder().decode([ContentBlock].self, from: data),
            let clean = try? Validation.sanitizeBlocks(blocks) {
             insertInline(clean); return
@@ -985,26 +1005,35 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public func insertFiles(_ urls: [URL], at characterIndex: Int?) {
-        guard let host else { return }
+        guard isEditable, let host else { return }
         let anchor = characterIndex ?? selectedRange().location
-        Task { @MainActor in
+        let fallbackNoteID = (host as? NoteEditorModel)?.noteID
+        let fallbackServices = (host as? NoteEditorModel)?.services
+        Task { @MainActor [weak self] in
             let blocks = await host.importFiles(urls)
             guard !blocks.isEmpty else { return }
-            self.insertBlocks(blocks, at: min(anchor, self.textStorage?.length ?? 0), actionName: "Add Files")
+            if let self, self.window != nil, self.isEditable {
+                self.insertBlocks(blocks, at: min(anchor, self.textStorage?.length ?? 0), actionName: "Add Files")
+            } else if let noteID = fallbackNoteID, let services = fallbackServices {
+                NoteEditorModel.appendBlocksDirectly(blocks, to: noteID, in: services)
+            }
         }
     }
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard isEditable else { return [] }
         if sender.draggingPasteboard.availableType(from: [.fileURL, .shadowNotesItem]) != nil { return .copy }
         return super.draggingEntered(sender)
     }
 
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard isEditable else { return [] }
         if sender.draggingPasteboard.availableType(from: [.fileURL, .shadowNotesItem]) != nil { return .copy }
         return super.draggingUpdated(sender)
     }
 
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard isEditable else { return false }
         let pboard = sender.draggingPasteboard
         let point = convert(sender.draggingLocation, from: nil)
         let index = characterIndexForInsertion(at: point)
@@ -1037,6 +1066,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     @objc public func snToggleStrike(_ sender: Any?) { toggleInline(.snStrike, actionName: "Strikethrough") }
     @objc public func snToggleCode(_ sender: Any?) { toggleInline(.snCode, actionName: "Code") }
     @objc public func snToggleHighlight(_ sender: Any?) { toggleInline(.snHighlight, actionName: "Highlight") }
+    @objc public func snToggleChecked(_ sender: Any?) { toggleChecked() }
 }
 
 public extension Notification.Name {

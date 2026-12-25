@@ -50,6 +50,7 @@ public struct AgentClient: Identifiable, Codable, Hashable, Sendable {
     public var revokedAt: Date?
     public var isPaused: Bool
     /// Last request that authenticated successfully.
+    public var queryVerified: Bool
     public var lastSeenAt: Date?
     /// Last successful `shadownotes_status` handshake.
     public var lastHandshakeAt: Date?
@@ -66,11 +67,11 @@ public struct AgentClient: Identifiable, Codable, Hashable, Sendable {
 
     public init(id: UUID = UUID(), name: String, preset: AgentPreset, permission: AgentPermission = .readOnly,
                 createdAt: Date = Date(), expiresAt: Date? = nil, revokedAt: Date? = nil, isPaused: Bool = false,
-                lastSeenAt: Date? = nil, lastHandshakeAt: Date? = nil, lastClientInfo: String? = nil,
+                lastSeenAt: Date? = nil, queryVerified: Bool = false, lastHandshakeAt: Date? = nil, lastClientInfo: String? = nil,
                 sendsDataOffDevice: Bool = true, includesInbox: Bool = false, allowsBinary: Bool = false, notebookIDs: [UUID] = [], itemIDs: [UUID] = []) {
         self.id = id; self.name = name; self.preset = preset; self.permission = permission
         self.createdAt = createdAt; self.expiresAt = expiresAt; self.revokedAt = revokedAt; self.isPaused = isPaused
-        self.lastSeenAt = lastSeenAt; self.lastHandshakeAt = lastHandshakeAt; self.lastClientInfo = lastClientInfo
+        self.queryVerified = queryVerified; self.lastSeenAt = lastSeenAt; self.lastHandshakeAt = lastHandshakeAt; self.lastClientInfo = lastClientInfo
         self.allowsBinary = allowsBinary && permission >= .propose
         self.sendsDataOffDevice = sendsDataOffDevice; self.includesInbox = includesInbox
         self.notebookIDs = notebookIDs; self.itemIDs = itemIDs
@@ -108,7 +109,7 @@ public extension AgentClient {
     func connectionState(now: Date = Date(), recentWindow: TimeInterval = 15 * 60) -> AgentConnectionState {
         if isRevoked || isExpired(at: now) { return .notConnected }
         if isPaused { return .restricted }
-        guard lastHandshakeAt != nil else { return .setupNeeded }
+        guard lastHandshakeAt != nil, queryVerified else { return .setupNeeded }
         if let seen = lastSeenAt, now.timeIntervalSince(seen) <= recentWindow { return .connected }
         return .offline
     }

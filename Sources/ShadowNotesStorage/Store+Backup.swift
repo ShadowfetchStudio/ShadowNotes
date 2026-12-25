@@ -1,5 +1,7 @@
 import Foundation
+import Compression
 import CryptoKit
+import Darwin
 import ShadowNotesCore
 
 /// Portable archive format, version 1. Documented in Docs/ARCHIVE_FORMAT.md.
@@ -66,48 +68,322 @@ enum ArchiveTool {
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).zip")
         defer { try? FileManager.default.removeItem(at: temporary) }
         let r = try run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--noextattr", directory.path, temporary.path])
-        guard r.status == 0, rename(temporary.path, destination.path) == 0 else { throw StorageError("archive_failed", "The backup file could not be written. Check that there is enough free space.") }
+        guard r.status == 0, chmod(temporary.path, 0o600) == 0, rename(temporary.path, destination.path) == 0 else {
+            throw StorageError("archive_failed", "The backup file could not be written. Check that there is enough free space.")
+        }
     }
 
-    /// Inspects the archive listing before extracting anything, so traversal names and decompression bombs are refused up front.
+    private struct ZipEntry {
+        var name: String
+        var isDirectory: Bool
+        var method: UInt16
+        var crc32: UInt32
+        var compressedSize: UInt64
+        var uncompressedSize: UInt64
+        var localHeaderOffset: UInt64
+    }
+
+    private static let crc32Table: [UInt32] = (0..<256).map { i in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1) }
+        return c
+    }
+
+    private static func updateCRC32(_ crc: UInt32, bytes: UnsafeRawBufferPointer) -> UInt32 {
+        var c = crc
+        for b in bytes { c = crc32Table[Int((c ^ UInt32(b)) & 0xFF)] ^ (c >> 8) }
+        return c
+    }
+
+    private static func readU16(_ d: Data, _ o: Int) -> UInt16 {
+        UInt16(d[d.startIndex + o]) | (UInt16(d[d.startIndex + o + 1]) << 8)
+    }
+    private static func readU32(_ d: Data, _ o: Int) -> UInt32 {
+        UInt32(readU16(d, o)) | (UInt32(readU16(d, o + 2)) << 16)
+    }
+    private static func readU64(_ d: Data, _ o: Int) -> UInt64 {
+        UInt64(readU32(d, o)) | (UInt64(readU32(d, o + 4)) << 32)
+    }
+
+    private static func readExact(_ handle: FileHandle, at offset: UInt64, count: Int) throws -> Data {
+        try handle.seek(toOffset: offset)
+        let data = try handle.read(upToCount: count) ?? Data()
+        guard data.count == count else { throw StorageError("archive_invalid", "That backup appears truncated or damaged.") }
+        return data
+    }
+
+    /// Parses and extracts a ZIP32/ZIP64 archive in-process: validates Central and Local headers together, refuses symlinks
+    /// and traversal paths up front, enforces live decompression byte/ratio limits, checks CRC32, and writes files with O_NOFOLLOW.
     static func unzipValidated(_ archive: URL, to destination: URL) throws {
-        let listing = try run("/usr/bin/zipinfo", ["-1", archive.path])
-        guard listing.status == 0 else { throw StorageError("archive_invalid", "That file is not a ShadowNotes backup (it is not a readable archive).") }
-        let names = listing.output.split(separator: "\n").map(String.init)
-        guard names.count <= maxEntries else { throw StorageError("archive_invalid", "That archive contains too many files to be a ShadowNotes backup.") }
-        for name in names {
+        let invalid = StorageError("archive_invalid", "That file is not a ShadowNotes backup (it is not a readable archive).")
+        let unsafe = StorageError("archive_unsafe", "That archive contains unsafe entries and was not opened.")
+        let fd = Darwin.open(archive.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw invalid }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { Darwin.close(fd); throw invalid }
+        let fileSize = UInt64(st.st_size)
+        guard fileSize >= 22 else { Darwin.close(fd); throw invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+
+        // Locate End of Central Directory (EOCD) within the trailing 65,557 bytes.
+        let tailSize = Int(min(fileSize, 65_557))
+        let tailOffset = fileSize - UInt64(tailSize)
+        let tail = try readExact(handle, at: tailOffset, count: tailSize)
+        var eocdPos: Int?
+        var scan = tail.count - 22
+        while scan >= 0 {
+            if readU32(tail, scan) == 0x0605_4B50 {
+                let commentLen = Int(readU16(tail, scan + 20))
+                if scan + 22 + commentLen == tail.count { eocdPos = scan; break }
+            }
+            scan -= 1
+        }
+        guard let eocdPos else { throw invalid }
+        var entryCount = UInt64(readU16(tail, eocdPos + 10))
+        var cdSize = UInt64(readU32(tail, eocdPos + 12))
+        var cdOffset = UInt64(readU32(tail, eocdPos + 16))
+        let eocdFileOffset = tailOffset + UInt64(eocdPos)
+
+        // Check for ZIP64 EOCD Locator immediately preceding EOCD.
+        if eocdFileOffset >= 20 {
+            let loc = try readExact(handle, at: eocdFileOffset - 20, count: 20)
+            if readU32(loc, 0) == 0x0706_4B50 {
+                let zip64Offset = readU64(loc, 8)
+                guard zip64Offset + 56 <= fileSize else { throw invalid }
+                let z64 = try readExact(handle, at: zip64Offset, count: 56)
+                guard readU32(z64, 0) == 0x0606_4B50 else { throw invalid }
+                entryCount = readU64(z64, 32)
+                cdSize = readU64(z64, 40)
+                cdOffset = readU64(z64, 48)
+            }
+        }
+        guard entryCount <= UInt64(maxEntries), cdSize <= 256 * 1024 * 1024,
+              let cdEnd = cdOffset.addingReportingOverflow(cdSize).overflow ? nil : cdOffset + cdSize,
+              cdEnd <= fileSize else { throw invalid }
+
+        let cd = try readExact(handle, at: cdOffset, count: Int(cdSize))
+        var entries: [ZipEntry] = []
+        entries.reserveCapacity(Int(entryCount))
+        var seenPaths = Set<String>()
+        var declaredUncompressed: UInt64 = 0
+        var declaredCompressed: UInt64 = 0
+        var cursor = 0
+        for _ in 0..<entryCount {
+            guard cursor + 46 <= cd.count, readU32(cd, cursor) == 0x0201_4B50 else { throw invalid }
+            let versionMadeBy = readU16(cd, cursor + 4)
+            let flags = readU16(cd, cursor + 8)
+            let method = readU16(cd, cursor + 10)
+            let crc = readU32(cd, cursor + 16)
+            var compSize = UInt64(readU32(cd, cursor + 20))
+            var uncompSize = UInt64(readU32(cd, cursor + 24))
+            let nameLen = Int(readU16(cd, cursor + 28))
+            let extraLen = Int(readU16(cd, cursor + 30))
+            let commentLen = Int(readU16(cd, cursor + 32))
+            let externalAttr = readU32(cd, cursor + 38)
+            var localOffset = UInt64(readU32(cd, cursor + 42))
+            let headerEnd = cursor + 46 + nameLen + extraLen + commentLen
+            guard headerEnd <= cd.count else { throw invalid }
+            guard (flags & 0x0001) == 0 else { throw invalid } // Encrypted archives unsupported.
+            guard method == 0 || method == 8 else { throw invalid }
+
+            let nameData = cd.subdata(in: (cursor + 46)..<(cursor + 46 + nameLen))
+            guard let name = String(data: nameData, encoding: .utf8), !name.isEmpty else { throw unsafe }
             let parts = name.split(separator: "/", omittingEmptySubsequences: false)
             if name.hasPrefix("/") || name.hasPrefix("~") || parts.contains("..") || name.contains("\\") || name.unicodeScalars.contains(where: { $0.value < 0x20 }) {
-                throw StorageError("archive_unsafe", "That archive contains unsafe file paths and was not opened.")
+                throw unsafe
+            }
+            // Parse ZIP64 extra field (0x0001) if any 32-bit field is sentinel 0xFFFFFFFF.
+            if uncompSize == 0xFFFF_FFFF || compSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                var ePos = cursor + 46 + nameLen
+                let eEnd = ePos + extraLen
+                while ePos + 4 <= eEnd {
+                    let tag = readU16(cd, ePos), len = Int(readU16(cd, ePos + 2))
+                    guard ePos + 4 + len <= eEnd else { throw invalid }
+                    if tag == 0x0001 {
+                        var f = ePos + 4
+                        if uncompSize == 0xFFFF_FFFF { guard f + 8 <= ePos + 4 + len else { throw invalid }; uncompSize = readU64(cd, f); f += 8 }
+                        if compSize == 0xFFFF_FFFF { guard f + 8 <= ePos + 4 + len else { throw invalid }; compSize = readU64(cd, f); f += 8 }
+                        if localOffset == 0xFFFF_FFFF { guard f + 8 <= ePos + 4 + len else { throw invalid }; localOffset = readU64(cd, f); f += 8 }
+                        break
+                    }
+                    ePos += 4 + len
+                }
+            }
+            // Reject symlinks, FIFOs, devices and sockets before creating anything on disk.
+            let hostOS = versionMadeBy >> 8
+            let unixMode = (externalAttr >> 16) & 0o170000
+            if hostOS == 3 || unixMode != 0 {
+                guard unixMode == 0 || unixMode == UInt32(S_IFREG) || unixMode == UInt32(S_IFDIR) else { throw unsafe }
+            }
+            let isDir = name.hasSuffix("/") || unixMode == UInt32(S_IFDIR)
+            let normalized = isDir ? String(name.dropLast(name.hasSuffix("/") ? 1 : 0)) : name
+            if !isDir, !seenPaths.insert(normalized.lowercased()).inserted { throw unsafe }
+            let (nextUncomp, uOverflow) = declaredUncompressed.addingReportingOverflow(uncompSize)
+            let (nextComp, cOverflow) = declaredCompressed.addingReportingOverflow(compSize)
+            guard !uOverflow, !cOverflow else { throw unsafe }
+            declaredUncompressed = nextUncomp
+            declaredCompressed = nextComp
+            entries.append(ZipEntry(name: name, isDirectory: isDir, method: method, crc32: crc,
+                                    compressedSize: compSize, uncompressedSize: uncompSize, localHeaderOffset: localOffset))
+            cursor = headerEnd
+        }
+
+        let freeBytes = UInt64(max(0, (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max))
+        let maxBytes = UInt64(maxUncompressedBytes)
+        if declaredUncompressed > maxBytes || (declaredUncompressed > 512 * 1024 * 1024 && declaredUncompressed / max(declaredCompressed, 1) > 200) {
+            throw StorageError("archive_unsafe", "That archive expands to an unreasonable size and was not opened.")
+        }
+        if declaredUncompressed > freeBytes { throw StorageError.diskFull }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let basePath = destination.resolvingSymlinksInPath().path
+        var totalWritten: UInt64 = 0
+        var totalRead: UInt64 = 0
+
+        for entry in entries {
+            // Verify the Local File Header matches the Central Directory to eliminate parser differentials.
+            guard entry.localHeaderOffset + 30 <= fileSize else { throw invalid }
+            let lh = try readExact(handle, at: entry.localHeaderOffset, count: 30)
+            guard readU32(lh, 0) == 0x0403_4B50 else { throw invalid }
+            let localMethod = readU16(lh, 8)
+            let localNameLen = Int(readU16(lh, 26))
+            let localExtraLen = Int(readU16(lh, 28))
+            guard localMethod == entry.method else { throw invalid }
+            let localNameOffset = entry.localHeaderOffset + 30
+            guard localNameOffset + UInt64(localNameLen + localExtraLen) <= fileSize else { throw invalid }
+            let localNameData = try readExact(handle, at: localNameOffset, count: localNameLen)
+            guard String(data: localNameData, encoding: .utf8) == entry.name else { throw unsafe }
+            let dataStart = localNameOffset + UInt64(localNameLen + localExtraLen)
+            let (dataEnd, endOverflow) = dataStart.addingReportingOverflow(entry.compressedSize)
+            guard !endOverflow, dataEnd <= fileSize else { throw invalid }
+
+            let cleanName = entry.name.hasSuffix("/") ? String(entry.name.dropLast()) : entry.name
+            if cleanName.isEmpty { continue }
+            let target = destination.appendingPathComponent(cleanName)
+            let parent = target.deletingLastPathComponent()
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let resolvedParent = parent.resolvingSymlinksInPath().path
+            guard resolvedParent == basePath || resolvedParent.hasPrefix(basePath + "/") else { throw unsafe }
+            if entry.isDirectory {
+                try fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                continue
+            }
+
+            let outFD = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard outFD >= 0 else { throw unsafe }
+            defer { Darwin.close(outFD) }
+
+            func writeBytes(_ ptr: UnsafeRawPointer, count: Int) throws {
+                var off = 0
+                while off < count {
+                    let n = Darwin.write(outFD, ptr.advanced(by: off), count - off)
+                    if n > 0 { off += n }
+                    else if n < 0 && errno == EINTR { continue }
+                    else if n < 0 && errno == ENOSPC { throw StorageError.diskFull }
+                    else { throw StorageError("archive_invalid", "That backup could not be unpacked. It may be damaged or incomplete.") }
+                }
+            }
+
+            try handle.seek(toOffset: dataStart)
+            var crc: UInt32 = 0xFFFF_FFFF
+            var writtenForEntry: UInt64 = 0
+
+            func checkLiveLimits(addedOut: UInt64, addedIn: UInt64) throws {
+                let (ew, eo) = writtenForEntry.addingReportingOverflow(addedOut)
+                let (tw, to) = totalWritten.addingReportingOverflow(addedOut)
+                let (tr, ro) = totalRead.addingReportingOverflow(addedIn)
+                guard !eo, !to, !ro, ew <= entry.uncompressedSize, tw <= maxBytes else {
+                    throw StorageError("archive_unsafe", "That archive expands past its declared size and was not opened.")
+                }
+                if tw > freeBytes { throw StorageError.diskFull }
+                if tw > 512 * 1024 * 1024 && tw / max(tr, 1) > 200 {
+                    throw StorageError("archive_unsafe", "That archive expands to an unreasonable size and was not opened.")
+                }
+                writtenForEntry = ew; totalWritten = tw; totalRead = tr
+            }
+
+            if entry.method == 0 {
+                guard entry.compressedSize == entry.uncompressedSize else { throw invalid }
+                var remaining = entry.compressedSize
+                while remaining > 0 {
+                    let step = Int(min(remaining, 1 << 20))
+                    let chunk = try autoreleasepool { try handle.read(upToCount: step) } ?? Data()
+                    guard chunk.count == step else { throw invalid }
+                    try checkLiveLimits(addedOut: UInt64(chunk.count), addedIn: UInt64(chunk.count))
+                    try chunk.withUnsafeBytes { raw in
+                        crc = updateCRC32(crc, bytes: raw)
+                        if let base = raw.baseAddress { try writeBytes(base, count: raw.count) }
+                    }
+                    remaining -= UInt64(chunk.count)
+                }
+            } else {
+                var stream = compression_stream(dst_ptr: UnsafeMutablePointer<UInt8>(bitPattern: 1)!, dst_size: 0,
+                                                src_ptr: UnsafePointer<UInt8>(bitPattern: 1)!, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                    throw invalid
+                }
+                defer { compression_stream_destroy(&stream) }
+                let outCap = 256 * 1024
+                var outBuf = [UInt8](repeating: 0, count: outCap)
+                var remaining = entry.compressedSize
+                var finished = false
+                while !finished {
+                    let step = Int(min(remaining, 64 * 1024))
+                    let chunk = step > 0 ? (try autoreleasepool { try handle.read(upToCount: step) } ?? Data()) : Data()
+                    guard chunk.count == step else { throw invalid }
+                    remaining -= UInt64(chunk.count)
+                    let flags: Int32 = remaining == 0 ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                    try chunk.withUnsafeBytes { srcRaw in
+                        stream.src_ptr = srcRaw.bindMemory(to: UInt8.self).baseAddress ?? UnsafePointer<UInt8>(bitPattern: 1)!
+                        stream.src_size = chunk.count
+                        var inputAccounted = false
+                        while true {
+                            let status = outBuf.withUnsafeMutableBufferPointer { dstBuf -> compression_status in
+                                stream.dst_ptr = dstBuf.baseAddress!
+                                stream.dst_size = outCap
+                                return compression_stream_process(&stream, flags)
+                            }
+                            let produced = outCap - stream.dst_size
+                            let inDelta = inputAccounted ? UInt64(0) : UInt64(chunk.count)
+                            inputAccounted = true
+                            if produced > 0 || inDelta > 0 {
+                                try checkLiveLimits(addedOut: UInt64(produced), addedIn: inDelta)
+                            }
+                            if produced > 0 {
+                                try outBuf.withUnsafeBytes { raw in
+                                    let slice = UnsafeRawBufferPointer(start: raw.baseAddress, count: produced)
+                                    crc = updateCRC32(crc, bytes: slice)
+                                    if let base = raw.baseAddress { try writeBytes(base, count: produced) }
+                                }
+                            }
+                            if status == COMPRESSION_STATUS_END { finished = true; break }
+                            guard status == COMPRESSION_STATUS_OK else { throw invalid }
+                            if stream.src_size == 0 && produced == 0 {
+                                if remaining == 0 { throw invalid }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            guard writtenForEntry == entry.uncompressedSize, (crc ^ 0xFFFF_FFFF) == entry.crc32 else {
+                throw StorageError("archive_corrupt", "A file inside the backup failed its integrity check. Nothing was imported.")
             }
         }
-        let totals = try run("/usr/bin/zipinfo", ["-t", archive.path])
-        // "N files, X bytes uncompressed, Y bytes compressed: Z%"
-        let numbers = totals.output.split(whereSeparator: { !$0.isNumber }).compactMap { Int64($0) }
-        guard totals.status == 0, numbers.count >= 3 else {
-            throw StorageError("archive_invalid", "Cannot verify the expanded size of this archive.")
-        }
-        do {
-            let uncompressed = numbers[1], compressed = max(numbers[2], 1)
-            let free = (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max
-            if uncompressed > maxUncompressedBytes || (uncompressed > 512 * 1024 * 1024 && uncompressed / compressed > 200) {
-                throw StorageError("archive_unsafe", "That archive expands to an unreasonable size and was not opened.")
-            }
-            if uncompressed > free { throw StorageError.diskFull }
-        }
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let r = try run("/usr/bin/ditto", ["-x", "-k", archive.path, destination.path])
-        guard r.status == 0 else { throw StorageError("archive_invalid", "That backup could not be unpacked. It may be damaged or incomplete.") }
         try rejectUnsafeEntries(in: destination)
     }
 
     /// After extraction: nothing but regular files and directories, and nothing that resolves outside the destination.
     static func rejectUnsafeEntries(in root: URL) throws {
         let base = root.resolvingSymlinksInPath().path
+        let prefix = base.hasSuffix("/") ? base : base + "/"
         guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey], options: []) else { return }
         for case let url as URL in e {
             let v = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey])
-            if v.isSymbolicLink == true || !(v.isRegularFile == true || v.isDirectory == true) || !url.resolvingSymlinksInPath().path.hasPrefix(base) {
+            let resolved = url.resolvingSymlinksInPath().path
+            if v.isSymbolicLink == true || !(v.isRegularFile == true || v.isDirectory == true) || !(resolved == base || resolved.hasPrefix(prefix)) {
                 throw StorageError("archive_unsafe", "That archive contains links or special files and was not opened.")
             }
         }
@@ -345,112 +621,154 @@ extension Store {
         var summary = ImportSummary()
 
         // Media first: objects are content-addressed, so re-importing identical bytes is harmless and nothing is duplicated.
-        for (index, entry) in archivedAttachments.enumerated() {
-            let a = entry.attachment
-            if a.storage == .copied {
-                guard let sha = a.sha256, ArchiveTool.isDigest(sha) else { throw invalid }
-                let source = root.appendingPathComponent("media/\(sha)/data")
-                guard let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw invalid }
-                guard try ArchiveTool.sha256(of: source) == sha else { throw StorageError("archive_corrupt", "Media for “\(a.filename)” does not match its checksum. Nothing was imported.") }
-                let dest = objectURL(sha: sha)
-                if fm.fileExists(atPath: dest.path) {
-                    guard try ArchiveTool.sha256(of: dest) == sha else { throw StorageError("archive_corrupt", "An existing media file is damaged. Restore the backup into a new workspace.") }
-                } else {
-                    try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try fm.copyItem(at: source, to: dest)
-                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-                }
-            }
-            progress?(0.6 * Double(index + 1) / Double(max(archivedAttachments.count, 1)))
-        }
-
-        try sync {
-            try db.transaction {
-                for entry in archivedAttachments where attachment(entry.attachment.id) == nil {
-                    var a = entry.attachment
-                    a.filename = Validation.sanitizeFilename(a.filename)
-                    if a.storage == .linked { summary.missingMedia.append(a.filename) }
-                    try insertAttachment(a, bookmark: nil, originalPath: nil)
-                    summary.attachments += 1
-                }
-                // Parents before children.
-                var pending = archivedNotebooks, guardCount = 0
-                while !pending.isEmpty, guardCount < 64 {
-                    guardCount += 1
-                    var next: [Notebook] = []
-                    for nb in pending {
-                        if notebook(nb.id) != nil { continue }
-                        if let parent = nb.parentID, notebook(parent) == nil, archivedNotebooks.contains(where: { $0.id == parent }) { next.append(nb); continue }
-                        let parent = nb.parentID.flatMap { notebook($0) }?.id
-                        try db.run("INSERT INTO notebooks(id, name, parent_id, sort_index, created_at, modified_at, is_sample) VALUES(?,?,?,?,?,?,?)",
-                                   [nb.id, String(Validation.cleanTitle(nb.name).prefix(Limits.maxNotebookNameLength)), parent, nb.sortIndex, nb.createdAt, nb.modifiedAt, nb.isSample])
-                        summary.notebooks += 1
-                    }
-                    pending = next
-                }
-                guard pending.isEmpty else { throw invalid }
-                for original in summaries {
-                    var item = original
-                    let path = "records/\(item.kind == .note ? "notes" : "boards")/\(item.id.uuidString).json"
-                    let record = try read(ArchiveItem.self, path)
-                    guard record.summary == original else { throw invalid }
-                    switch original.kind {
-                    case .note:
-                        guard let blocks = record.blocks, record.board == nil,
-                              archivedIDs.isSuperset(of: blocks.compactMap(\.attachmentID)) else { throw invalid }
-                    case .board:
-                        guard let board = record.board, record.blocks == nil,
-                              archivedIDs.isSuperset(of: board.nodes.compactMap(\.attachmentID)) else { throw invalid }
-                    }
-                    if let nb = item.notebookID, notebook(nb) == nil { item.notebookID = nil }
-                    var remapNodes = false
-                    if let existing = self.item(item.id) {
-                        switch collisions {
-                        case .skip: summary.skipped += 1; continue
-                        case .keepBoth:
-                            item.id = UUID(); item.title = Validation.cleanTitle(item.title + " (restored)"); remapNodes = true
-                            summary.duplicated += 1
-                        case .replace:
-                            if existing.kind == .note { try snapshot(existing, reason: "Before restoring from a backup") }
-                            for table in ["blocks", "nodes", "edges"] { try db.run("DELETE FROM \(table) WHERE item_id = ?", [existing.id]) }
-                            try db.run("DELETE FROM attachment_refs WHERE item_id = ?", [existing.id])
-                            try db.run("DELETE FROM links WHERE source_item_id = ?", [existing.id])
-                            try db.run("DELETE FROM item_tags WHERE item_id = ?", [existing.id])
-                            try db.run("DELETE FROM items WHERE id = ?", [existing.id])
-                            item.revision = existing.revision + 1
-                            summary.replaced += 1
+        // Track newly created objects so they are cleaned up if the database transaction fails.
+        var createdObjects: [URL] = []
+        do {
+            for (index, entry) in archivedAttachments.enumerated() {
+                let a = entry.attachment
+                if a.storage == .copied {
+                    guard let sha = a.sha256, ArchiveTool.isDigest(sha) else { throw invalid }
+                    let source = root.appendingPathComponent("media/\(sha)/data")
+                    guard let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw invalid }
+                    guard try ArchiveTool.sha256(of: source) == sha else { throw StorageError("archive_corrupt", "Media for “\(a.filename)” does not match its checksum. Nothing was imported.") }
+                    let dest = objectURL(sha: sha)
+                    try sync {
+                        if fm.fileExists(atPath: dest.path) {
+                            guard try ArchiveTool.sha256(of: dest) == sha else { throw StorageError("archive_corrupt", "An existing media file is damaged. Restore the backup into a new workspace.") }
+                        } else {
+                            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try fm.copyItem(at: source, to: dest)
+                            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+                            createdObjects.append(dest)
                         }
                     }
-                    item.title = Validation.cleanTitle(item.title)
-                    try insertItem(item)
-                    switch item.kind {
-                    case .note:
-                        let blocks = try Validation.sanitizeBlocks(record.blocks ?? [], regenerateIDs: remapNodes || blockIDsInUse(record.blocks ?? []))
-                        try writeBlocks(blocks, itemID: item.id)
-                        try refreshDerived(noteID: item.id, blocks: blocks)
-                        summary.notes += 1
-                    case .board:
-                        var doc = record.board ?? BoardDocument()
-                        if remapNodes || nodeIDsInUse(doc.nodes) {
-                            var map: [UUID: UUID] = [:]
-                            for i in doc.nodes.indices { let n = UUID(); map[doc.nodes[i].id] = n; doc.nodes[i].id = n }
-                            doc.edges = doc.edges.compactMap { e in
-                                guard let f = map[e.from], let t = map[e.to] else { return nil }
-                                return BoardEdge(from: f, to: t, label: e.label, directed: e.directed)
+                }
+                progress?(0.6 * Double(index + 1) / Double(max(archivedAttachments.count, 1)))
+            }
+
+            try sync {
+                try db.transaction {
+                    var remappedAttachments: [UUID: UUID] = [:]
+                    for entry in archivedAttachments {
+                        var a = entry.attachment
+                        a.filename = Validation.sanitizeFilename(a.filename)
+                        if let existing = attachment(a.id) {
+                            // Never silently bind an imported note to a different existing file on UUID collision.
+                            if existing.storage == a.storage && existing.sha256 == a.sha256 && existing.contentType == a.contentType {
+                                continue
+                            }
+                            let newID = UUID()
+                            remappedAttachments[a.id] = newID
+                            a.id = newID
+                        }
+                        if a.storage == .linked { summary.missingMedia.append(a.filename) }
+                        try insertAttachment(a, bookmark: nil, originalPath: nil)
+                        summary.attachments += 1
+                    }
+                    // Parents before children; enforce notebook nesting limits and non-empty names.
+                    var pending = archivedNotebooks, guardCount = 0
+                    while !pending.isEmpty, guardCount < Limits.maxNotebookDepth + 2 {
+                        guardCount += 1
+                        var next: [Notebook] = []
+                        for nb in pending {
+                            if notebook(nb.id) != nil { continue }
+                            if let parent = nb.parentID, notebook(parent) == nil, archivedNotebooks.contains(where: { $0.id == parent }) { next.append(nb); continue }
+                            var parent = nb.parentID.flatMap { notebook($0) }?.id
+                            if let p = parent, depth(ofNotebook: p) >= Limits.maxNotebookDepth { parent = nil }
+                            let cleanName = String(Validation.cleanTitle(nb.name).prefix(Limits.maxNotebookNameLength))
+                            let finalName = cleanName.isEmpty ? "Imported Notebook" : cleanName
+                            try db.run("INSERT INTO notebooks(id, name, parent_id, sort_index, created_at, modified_at, is_sample) VALUES(?,?,?,?,?,?,?)",
+                                       [nb.id, finalName, parent, nb.sortIndex, nb.createdAt, nb.modifiedAt, nb.isSample])
+                            summary.notebooks += 1
+                        }
+                        pending = next
+                    }
+                    guard pending.isEmpty else { throw invalid }
+                    for original in summaries {
+                        var item = original
+                        let path = "records/\(item.kind == .note ? "notes" : "boards")/\(item.id.uuidString).json"
+                        let record = try read(ArchiveItem.self, path)
+                        guard record.summary == original else { throw invalid }
+                        switch original.kind {
+                        case .note:
+                            guard let blocks = record.blocks, record.board == nil,
+                                  archivedIDs.isSuperset(of: blocks.compactMap(\.attachmentID)) else { throw invalid }
+                        case .board:
+                            guard let board = record.board, record.blocks == nil,
+                                  archivedIDs.isSuperset(of: board.nodes.compactMap(\.attachmentID)) else { throw invalid }
+                        }
+                        if let nb = item.notebookID, notebook(nb) == nil { item.notebookID = nil }
+                        var remapNodes = false
+                        if let existing = self.item(item.id) {
+                            switch collisions {
+                            case .skip: summary.skipped += 1; continue
+                            case .keepBoth:
+                                item.id = UUID(); item.title = Validation.cleanTitle(item.title + " (restored)"); remapNodes = true
+                                summary.duplicated += 1
+                            case .replace:
+                                guard existing.kind == item.kind else {
+                                    throw StorageError("invalid_state", "Cannot replace an existing \(existing.kind.rawValue) with an archived \(item.kind.rawValue) that shares its ID. Use Keep Both instead.")
+                                }
+                                if existing.kind == .note { try snapshot(existing, reason: "Before restoring from a backup") }
+                                let existingRowID = try db.first("SELECT rowid FROM items WHERE id = ?", [existing.id]) { $0.int64("rowid") }
+                                for table in ["blocks", "nodes", "edges"] { try db.run("DELETE FROM \(table) WHERE item_id = ?", [existing.id]) }
+                                try db.run("DELETE FROM attachment_refs WHERE item_id = ?", [existing.id])
+                                try db.run("DELETE FROM links WHERE source_item_id = ?", [existing.id])
+                                try db.run("DELETE FROM item_tags WHERE item_id = ?", [existing.id])
+                                try deleteSearchEntry(existing.id, rowid: existingRowID)
+                                try db.run("DELETE FROM items WHERE id = ?", [existing.id])
+                                item.revision = existing.revision + 1
+                                summary.replaced += 1
                             }
                         }
-                        let ids = Set(doc.nodes.map(\.id))
-                        doc.edges = doc.edges.filter { ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }
-                        try db.run("UPDATE items SET viewport = ? WHERE id = ?", [try JSON.string(doc.viewport), item.id])
-                        try writeBoardChange(BoardChange(upsertNodes: doc.nodes, upsertEdges: doc.edges), boardID: item.id)
-                        try refreshDerived(boardID: item.id)
-                        summary.boards += 1
+                        item.title = Validation.cleanTitle(item.title)
+                        if let thumb = item.thumbnailAttachmentID, let remapped = remappedAttachments[thumb] { item.thumbnailAttachmentID = remapped }
+                        try insertItem(item)
+                        switch item.kind {
+                        case .note:
+                            var rawBlocks = record.blocks ?? []
+                            if !remappedAttachments.isEmpty {
+                                for i in rawBlocks.indices {
+                                    if let a = rawBlocks[i].attachmentID, let r = remappedAttachments[a] { rawBlocks[i].attachmentID = r }
+                                }
+                            }
+                            let blocks = try Validation.sanitizeBlocks(rawBlocks, regenerateIDs: remapNodes || blockIDsInUse(rawBlocks))
+                            try writeBlocks(blocks, itemID: item.id)
+                            try refreshDerived(noteID: item.id, blocks: blocks)
+                            summary.notes += 1
+                        case .board:
+                            var doc = record.board ?? BoardDocument()
+                            if !remappedAttachments.isEmpty {
+                                for i in doc.nodes.indices {
+                                    if let a = doc.nodes[i].attachmentID, let r = remappedAttachments[a] { doc.nodes[i].attachmentID = r }
+                                }
+                            }
+                            if remapNodes || nodeIDsInUse(doc.nodes) || edgeIDsInUse(doc.edges) {
+                                var map: [UUID: UUID] = [:]
+                                for i in doc.nodes.indices { let n = UUID(); map[doc.nodes[i].id] = n; doc.nodes[i].id = n }
+                                doc.edges = doc.edges.compactMap { e in
+                                    guard let f = map[e.from], let t = map[e.to] else { return nil }
+                                    return BoardEdge(from: f, to: t, label: e.label, directed: e.directed)
+                                }
+                            }
+                            let ids = Set(doc.nodes.map(\.id))
+                            doc.edges = doc.edges.filter { ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }
+                            try db.run("UPDATE items SET viewport = ? WHERE id = ?", [try JSON.string(doc.viewport), item.id])
+                            try writeBoardChange(BoardChange(upsertNodes: doc.nodes, upsertEdges: doc.edges), boardID: item.id)
+                            let savedDoc = try boardDocument(item.id)
+                            try refreshDerived(boardID: item.id, preloaded: savedDoc)
+                            summary.boards += 1
+                        }
+                        if !item.tags.isEmpty { try setTags(item.tags, for: item.id) }
+                        else { try reindex(item.id) }
                     }
-                    if !item.tags.isEmpty { try setTags(item.tags, for: item.id) }
-                    try reindex(item.id)
+                    let existingCollectionIDs = Set(smartCollections().map(\.id))
+                    for c in collections where !existingCollectionIDs.contains(c.id) { try saveSmartCollection(c) }
                 }
-                for c in collections where !smartCollections().contains(where: { $0.id == c.id }) { try saveSmartCollection(c) }
             }
+        } catch {
+            for url in createdObjects { try? fm.removeItem(at: url) }
+            throw error
         }
         progress?(1)
         notify([.items, .notebooks, .tags, .content, .attachments, .collections])
@@ -458,13 +776,30 @@ extension Store {
     }
 
     private func blockIDsInUse(_ blocks: [ContentBlock]) -> Bool {
-        guard let first = blocks.first else { return false }
-        return ((try? db.scalarInt("SELECT COUNT(*) FROM blocks WHERE id = ?", [first.id])) ?? 0) > 0
+        for block in blocks {
+            if ((try? db.scalarInt("SELECT EXISTS(SELECT 1 FROM blocks WHERE id = ?) OR EXISTS(SELECT 1 FROM nodes WHERE id = ?)", [block.id, block.id])) ?? 0) != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     private func nodeIDsInUse(_ nodes: [BoardNode]) -> Bool {
-        guard let first = nodes.first else { return false }
-        return ((try? db.scalarInt("SELECT COUNT(*) FROM nodes WHERE id = ?", [first.id])) ?? 0) > 0
+        for node in nodes {
+            if ((try? db.scalarInt("SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ?) OR EXISTS(SELECT 1 FROM blocks WHERE id = ?)", [node.id, node.id])) ?? 0) != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func edgeIDsInUse(_ edges: [BoardEdge]) -> Bool {
+        for edge in edges {
+            if ((try? db.scalarInt("SELECT EXISTS(SELECT 1 FROM edges WHERE id = ?)", [edge.id])) ?? 0) != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Export selected items
@@ -500,7 +835,9 @@ extension Store {
                         var name = a.filename, k = 2
                         while fm.fileExists(atPath: mediaDir.appendingPathComponent(name).path) {
                             if let sha = a.sha256, (try? ArchiveTool.sha256(of: mediaDir.appendingPathComponent(name))) == sha { break }
-                            name = ((a.filename as NSString).deletingPathExtension) + " \(k)." + (a.filename as NSString).pathExtension; k += 1
+                            let stem = (a.filename as NSString).deletingPathExtension
+                            let ext = (a.filename as NSString).pathExtension
+                            name = ext.isEmpty ? "\(stem) \(k)" : "\(stem) \(k).\(ext)"; k += 1
                         }
                         if !fm.fileExists(atPath: mediaDir.appendingPathComponent(name).path) { try fm.copyItem(at: source, to: mediaDir.appendingPathComponent(name)) }
                         names[a.id] = "attachments/" + name

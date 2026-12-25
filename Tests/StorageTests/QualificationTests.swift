@@ -7,11 +7,12 @@ final class QualificationTests: StoreTestCase {
         let c = try store.createAgentClient(AgentClient(name: "Synthetic", preset: .test, permission: .propose, allowsBinary: true))
         store.close()
         let db = try Database(path: root.appendingPathComponent("ws/ShadowNotes.sqlite").path)
-        try db.exec("ALTER TABLE agent_clients DROP COLUMN allows_binary; PRAGMA user_version=1")
+        try db.exec("ALTER TABLE agent_clients DROP COLUMN allows_binary; ALTER TABLE agent_clients DROP COLUMN query_verified; PRAGMA user_version=1")
         db.close()
         store = try Store(root: root.appendingPathComponent("ws"))
         var loaded = try XCTUnwrap(store.agentClient(c.client.id))
         XCTAssertFalse(loaded.allowsBinary)
+        XCTAssertFalse(loaded.queryVerified)
         loaded.allowsBinary = true
         try store.updateAgentClient(loaded)
         try reopen()
@@ -19,6 +20,25 @@ final class QualificationTests: StoreTestCase {
         loaded.permission = .readOnly
         try store.updateAgentClient(loaded)
         XCTAssertFalse(try XCTUnwrap(store.agentClient(loaded.id)).allowsBinary)
+    }
+
+    func testV2HandshakeNeedsFreshQueryAndRotationInvalidatesProof() throws {
+        let grant = try store.createAgentClient(AgentClient(name: "Local", preset: .test))
+        let id = grant.client.id
+        store.recordAgentSeen(id, handshake: true, clientInfo: nil)
+        store.close()
+        let db = try Database(path: root.appendingPathComponent("ws/ShadowNotes.sqlite").path)
+        try db.exec("ALTER TABLE agent_clients DROP COLUMN query_verified; PRAGMA user_version=2")
+        db.close()
+        store = try Store(root: root.appendingPathComponent("ws"))
+        XCTAssertEqual(store.agentClient(id)?.connectionState(), .setupNeeded)
+        store.recordAgentSeen(id, handshake: false, query: true, clientInfo: nil)
+        try reopen()
+        XCTAssertEqual(store.agentClient(id)?.connectionState(), .connected)
+        _ = try store.rotateAgentToken(id)
+        store.recordAgentSeen(id, handshake: false, query: true, clientInfo: nil)
+        store.recordAgentSeen(id, handshake: true, clientInfo: nil)
+        XCTAssertEqual(store.agentClient(id)?.connectionState(), .setupNeeded)
     }
 
     func testFiveWorkflowsOnFirstAndReturningUse() throws {

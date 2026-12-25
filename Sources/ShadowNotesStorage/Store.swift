@@ -61,6 +61,8 @@ public final class Store: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     private let searchLock = NSLock()
     private var pendingChange = StoreChange()
+    private var deferredChange = StoreChange()
+    private var hasDeferredChange = false
     private var changeScheduled = false
     var dirtyIndexItems = Set<UUID>()
     /// Injected clock for deterministic tests.
@@ -72,12 +74,26 @@ public final class Store: @unchecked Sendable {
         db = try Database(path: paths.database.path)
         try Schema.migrate(db)
         searchDB = try Database(path: paths.database.path, readOnly: true)
+        db.onTransactionCommit = { [weak self] in self?.flushDeferredNotifications() }
+        db.onTransactionRollback = { [weak self] in self?.discardDeferredNotifications() }
+        if meta("needs_search_rowid_rebuild") == "1" {
+            if indexedItemCount > 0 { try rebuildSearchIndex() }
+            setMeta("needs_search_rowid_rebuild", nil)
+        }
         cleanStaging()
     }
 
     public convenience init(root: URL) throws { try self.init(paths: WorkspacePaths(root: root)) }
 
-    public func close() { sync { flushIndex(); db.close(); searchDB.close() } }
+    public func close() {
+        sync {
+            flushIndex()
+            searchLock.lock()
+            searchDB.close()
+            searchLock.unlock()
+            db.close()
+        }
+    }
 
     @discardableResult
     func sync<T>(_ body: () throws -> T) rethrows -> T {
@@ -92,13 +108,41 @@ public final class Store: @unchecked Sendable {
 
     func notify(_ scopes: Set<StoreChange.Scope>, items: [UUID] = [], source: String? = nil) {
         lock.lock()
+        if db.isInTransaction {
+            deferredChange.scopes.formUnion(scopes)
+            deferredChange.itemIDs.formUnion(items)
+            if let source { deferredChange.sources.insert(source) } else { deferredChange.sources.insert("") }
+            hasDeferredChange = true
+            lock.unlock()
+            return
+        }
+        enqueueNotificationLocked(scopes: scopes, items: items, sources: [source ?? ""])
+        lock.unlock()
+    }
+
+    private func flushDeferredNotifications() {
+        lock.lock()
+        guard hasDeferredChange else { lock.unlock(); return }
+        let change = deferredChange
+        deferredChange = StoreChange()
+        hasDeferredChange = false
+        enqueueNotificationLocked(scopes: change.scopes, items: Array(change.itemIDs), sources: change.sources)
+        lock.unlock()
+    }
+
+    private func discardDeferredNotifications() {
+        lock.lock()
+        deferredChange = StoreChange()
+        hasDeferredChange = false
+        lock.unlock()
+    }
+
+    private func enqueueNotificationLocked(scopes: Set<StoreChange.Scope>, items: [UUID], sources: Set<String>) {
         pendingChange.scopes.formUnion(scopes)
         pendingChange.itemIDs.formUnion(items)
-        if let source { pendingChange.sources.insert(source) } else { pendingChange.sources.insert("") }
-        let schedule = !changeScheduled
+        pendingChange.sources.formUnion(sources)
+        guard !changeScheduled else { return }
         changeScheduled = true
-        lock.unlock()
-        guard schedule else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
@@ -123,10 +167,18 @@ public final class Store: @unchecked Sendable {
         }
     }
 
-    /// Runs SQLite's integrity check. Returns nil when healthy, otherwise a description.
+    /// Runs SQLite's full integrity check. Returns nil when healthy, otherwise a description.
     public func integrityProblem() -> String? {
         sync {
             let rows = (try? db.query("PRAGMA integrity_check") { $0.string("integrity_check") }) ?? ["check failed"]
+            return rows == ["ok"] ? nil : rows.prefix(5).joined(separator: "; ")
+        }
+    }
+
+    /// Faster structural integrity check for launch (skips cross-checking every index entry).
+    public func quickIntegrityProblem() -> String? {
+        sync {
+            let rows = (try? db.query("PRAGMA quick_check") { $0.string("quick_check") }) ?? ["check failed"]
             return rows == ["ok"] ? nil : rows.prefix(5).joined(separator: "; ")
         }
     }
@@ -188,6 +240,8 @@ public final class Store: @unchecked Sendable {
 
     public func moveNotebook(_ id: UUID, toParent parentID: UUID?) throws {
         try sync {
+            guard notebook(id) != nil else { throw StorageError.notFound("That notebook") }
+            if let parentID { guard notebook(parentID) != nil else { throw StorageError.notFound("The parent notebook") } }
             var cursor = parentID
             while let c = cursor {
                 guard c != id else { throw StorageError("invalid_argument", "A notebook cannot be moved inside itself.") }
@@ -224,7 +278,12 @@ public final class Store: @unchecked Sendable {
             try db.transaction {
                 let t = now()
                 for nb in ids {
+                    let affected = try db.query("SELECT rowid, id FROM items WHERE notebook_id = ? AND trashed_at IS NULL", [nb]) { ($0.int64("rowid"), $0.uuid("id")) }
                     try db.run("UPDATE items SET trashed_at = COALESCE(trashed_at, ?), notebook_id = NULL WHERE notebook_id = ?", [t, nb])
+                    for (rowid, itemID) in affected {
+                        try deleteSearchEntry(itemID, rowid: rowid)
+                        dirtyIndexItems.remove(itemID)
+                    }
                     try db.run("DELETE FROM agent_grants WHERE notebook_id = ?", [nb])
                 }
                 for nb in ids.reversed() { try db.run("DELETE FROM notebooks WHERE id = ?", [nb]) }
@@ -348,11 +407,19 @@ public final class Store: @unchecked Sendable {
     }
 
     public func setFavorite(_ ids: [UUID], _ value: Bool) {
-        sync { for id in ids { try? db.run("UPDATE items SET favorite = ? WHERE id = ?", [value, id]) }; notify([.items], items: ids) }
+        guard !ids.isEmpty else { return }
+        sync {
+            try? db.transaction { for id in ids { try db.run("UPDATE items SET favorite = ? WHERE id = ?", [value, id]) } }
+            notify([.items], items: ids)
+        }
     }
 
     public func setPinned(_ ids: [UUID], _ value: Bool) {
-        sync { for id in ids { try? db.run("UPDATE items SET pinned = ? WHERE id = ?", [value, id]) }; notify([.items], items: ids) }
+        guard !ids.isEmpty else { return }
+        sync {
+            try? db.transaction { for id in ids { try db.run("UPDATE items SET pinned = ? WHERE id = ?", [value, id]) } }
+            notify([.items], items: ids)
+        }
     }
 
     public func setSortIndex(_ id: UUID, _ value: Double) {
@@ -360,20 +427,29 @@ public final class Store: @unchecked Sendable {
     }
 
     public func trashItems(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
         sync {
             let t = now()
-            for id in ids { try? db.run("UPDATE items SET trashed_at = ? WHERE id = ? AND trashed_at IS NULL", [t, id]) }
-            for id in ids { try? reindex(id) }
+            try? db.transaction {
+                for id in ids {
+                    try db.run("UPDATE items SET trashed_at = ? WHERE id = ? AND trashed_at IS NULL", [t, id])
+                    try deleteSearchEntry(id)
+                    dirtyIndexItems.remove(id)
+                }
+            }
             notify([.items], items: ids)
         }
     }
 
     public func restoreItems(_ ids: [UUID]) {
+        guard !ids.isEmpty else { return }
         sync {
-            for id in ids {
-                // If the notebook was deleted in the meantime the item returns to the Inbox.
-                try? db.run("UPDATE items SET trashed_at = NULL, notebook_id = CASE WHEN notebook_id IN (SELECT id FROM notebooks) THEN notebook_id ELSE NULL END WHERE id = ?", [id])
-                try? reindex(id)
+            try? db.transaction {
+                for id in ids {
+                    // If the notebook was deleted in the meantime the item returns to the Inbox.
+                    try db.run("UPDATE items SET trashed_at = NULL, notebook_id = CASE WHEN notebook_id IN (SELECT id FROM notebooks) THEN notebook_id ELSE NULL END WHERE id = ?", [id])
+                    try reindex(id)
+                }
             }
             notify([.items], items: ids)
         }
@@ -384,7 +460,7 @@ public final class Store: @unchecked Sendable {
         try sync {
             try db.transaction {
                 for id in ids {
-                    guard try db.scalarInt("SELECT COUNT(*) FROM items WHERE id = ? AND trashed_at IS NOT NULL", [id]) == 1 else {
+                    guard let rowid = try db.first("SELECT rowid FROM items WHERE id = ? AND trashed_at IS NOT NULL", [id], { $0.int64("rowid") }) else {
                         throw StorageError("invalid_state", "Only items in the Trash can be deleted permanently.")
                     }
                     for table in ["blocks", "nodes", "edges"] { try db.run("DELETE FROM \(table) WHERE item_id = ?", [id]) }
@@ -392,7 +468,8 @@ public final class Store: @unchecked Sendable {
                     try db.run("DELETE FROM links WHERE source_item_id = ?", [id])
                     try db.run("DELETE FROM item_tags WHERE item_id = ?", [id])
                     try db.run("DELETE FROM revisions WHERE item_id = ?", [id])
-                    try db.run("DELETE FROM search WHERE item_id = ?", [id.uuidString])
+                    try deleteSearchEntry(id, rowid: rowid)
+                    dirtyIndexItems.remove(id)
                     try db.run("DELETE FROM agent_grants WHERE item_id = ?", [id])
                     try db.run("DELETE FROM items WHERE id = ?", [id])
                 }

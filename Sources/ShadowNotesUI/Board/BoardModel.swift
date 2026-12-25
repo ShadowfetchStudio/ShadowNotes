@@ -18,6 +18,7 @@ public enum BoardCommand: String, CaseIterable, Sendable {
     case toggleOutline, toggleMinimap, toggleGrid, toggleSnap
     case exportPNG, exportPDF, exportJSON, exportMarkdown
     case noteFromSelection, tasksFromSelection
+    case focusTitle
 
     public var title: String {
         switch self {
@@ -59,6 +60,7 @@ public enum BoardCommand: String, CaseIterable, Sendable {
         case .exportMarkdown: return "Export Outline as Markdown…"
         case .noteFromSelection: return "Create Note from Selection"
         case .tasksFromSelection: return "Convert Selection to Tasks"
+        case .focusTitle: return "Edit Title"
         }
     }
 
@@ -83,6 +85,13 @@ struct BoardClip: Codable {
     var edges: [BoardEdge]
 }
 
+/// Decoupled viewport state so high-frequency pan/zoom updates only invalidate the zoom readout and minimap.
+@MainActor
+final class BoardViewportState: ObservableObject {
+    @Published var camera = BoardCamera()
+    var viewSize: CGSize = .zero
+}
+
 @MainActor
 final class BoardModel: ObservableObject {
     let boardID: UUID
@@ -91,18 +100,51 @@ final class BoardModel: ObservableObject {
     let sourceToken = "board-" + UUID().uuidString
     let undoManager = UndoManager()
     let renderer = BoardRenderer()
+    let viewportState = BoardViewportState()
 
     @Published private(set) var document = BoardDocument()
     @Published private(set) var item: ItemSummary?
+    @Published private(set) var outlineRows: [BoardOutlineRow] = []
     @Published var selection: Set<UUID> = [] { didSet { if selection != oldValue { selectionOrder = selectionOrder.filter(selection.contains) + selection.filter { !selectionOrder.contains($0) }; canvas?.selectionChanged() } } }
     @Published var selectedEdges: Set<UUID> = [] { didSet { if selectedEdges != oldValue { canvas?.needsDisplay = true } } }
-    @Published var camera = BoardCamera() { didSet { if camera != oldValue { cameraChanged() } } }
-    @Published var viewSize: CGSize = .zero
     @Published var loadError: String?
+    @Published var titleFocusRequest = 0
     @Published var showOutline = UserDefaults.standard.bool(forKey: "boardShowOutline") { didSet { UserDefaults.standard.set(showOutline, forKey: "boardShowOutline") } }
     @Published var showMinimap = UserDefaults.standard.bool(forKey: "boardShowMinimap") { didSet { UserDefaults.standard.set(showMinimap, forKey: "boardShowMinimap") } }
     @Published var showGrid = (UserDefaults.standard.object(forKey: "boardShowGrid") as? Bool ?? true) { didSet { UserDefaults.standard.set(showGrid, forKey: "boardShowGrid"); canvas?.needsDisplay = true } }
     @Published var snapToGrid = UserDefaults.standard.bool(forKey: "boardSnap") { didSet { UserDefaults.standard.set(snapToGrid, forKey: "boardSnap") } }
+
+    private var _camera = BoardCamera()
+    private var viewportPublishScheduled = false
+
+    var camera: BoardCamera {
+        get { _camera }
+        set {
+            guard newValue != _camera else { return }
+            _camera = newValue
+            scheduleViewportPublish()
+            cameraChanged()
+        }
+    }
+
+    var viewSize: CGSize {
+        get { viewportState.viewSize }
+        set { viewportState.viewSize = newValue }
+    }
+
+    private func scheduleViewportPublish() {
+        guard !viewportPublishScheduled else { return }
+        viewportPublishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.viewportPublishScheduled = false
+            if self.viewportState.camera != self._camera {
+                self.viewportState.camera = self._camera
+            }
+        }
+    }
+
+    var isReadOnly: Bool { item?.trashedAt != nil }
 
     weak var canvas: BoardCanvasNSView?
     private(set) var selectionOrder: [UUID] = []
@@ -112,10 +154,11 @@ final class BoardModel: ObservableObject {
     private var didInitialFit = false
     private var needsInitialFit = false
     private var viewportSave: DispatchWorkItem?
+    private var indexFlushWork: DispatchWorkItem?
     private var itemCache: [UUID: ItemSummary?] = [:]
     private var attachmentCache: [UUID: Attachment?] = [:]
     private var requestedThumbnails = Set<UUID>()
-    private var observer: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
     init(boardID: UUID, services: AppServices) {
         self.boardID = boardID
@@ -123,38 +166,60 @@ final class BoardModel: ObservableObject {
         undoManager.levelsOfUndo = 200
         undoManager.groupsByEvent = false
         load()
-        observer = NotificationCenter.default.addObserver(forName: Store.didChangeNotification, object: services.store, queue: .main) { [weak self] note in
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: Store.didChangeNotification, object: services.store, queue: .main) { [weak self] note in
             guard let change = note.userInfo?["change"] as? StoreChange else { return }
             Task { @MainActor in self?.storeChanged(change) }
-        }
+        })
+        observers.append(center.addObserver(forName: .flushEditors, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flush() }
+        })
+        observers.append(center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flush() }
+        })
     }
 
-    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
+    deinit { for o in observers { NotificationCenter.default.removeObserver(o) } }
 
     // MARK: Loading and syncing
+
+    private func rebuildOutline() {
+        outlineRows = BoardOutline.rows(for: document, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle })
+    }
 
     private func load() {
         do {
             let content = try store.board(boardID)
             document = content.document
             item = content.item
-            camera = BoardCamera(content.document.viewport)
+            _camera = BoardCamera(content.document.viewport)
+            viewportState.camera = _camera
             needsInitialFit = content.document.viewport == BoardViewport()
             loadError = nil
+            rebuildOutline()
         } catch {
             loadError = (error as? LocalizedError)?.errorDescription ?? "This board could not be opened."
         }
     }
 
     private func storeChanged(_ change: StoreChange) {
-        itemCache.removeAll()
-        if change.scopes.contains(.attachments) { attachmentCache.removeAll() }
+        let relevant: Set<StoreChange.Scope> = [.items, .content, .attachments]
+        guard !change.scopes.intersection(relevant).isEmpty else { return }
+        if change.scopes.contains(.items) || change.scopes.contains(.content) {
+            itemCache.removeAll()
+        }
+        if change.scopes.contains(.attachments) {
+            attachmentCache.removeAll()
+            requestedThumbnails.removeAll()
+        }
         if change.itemIDs.contains(boardID) {
             item = store.item(boardID) ?? item
             // Anything not written by this view (an accepted agent proposal, a restore, another window) is reloaded.
             if change.scopes.contains(.content), !(change.sources.subtracting([sourceToken]).isEmpty) {
                 if isInteracting { needsReload = true } else { reloadFromStore() }
             }
+        } else if change.scopes.contains(.items) && document.nodes.contains(where: { $0.kind == .noteRef }) {
+            rebuildOutline()
         }
         canvas?.needsDisplay = true
     }
@@ -165,6 +230,7 @@ final class BoardModel: ObservableObject {
         document.edges = content.document.edges
         item = content.item
         pruneSelection()
+        rebuildOutline()
         canvas?.contentChanged()
     }
 
@@ -192,7 +258,40 @@ final class BoardModel: ObservableObject {
 
     func flushViewport() {
         viewportSave?.cancel()
+        viewportSave = nil
         store.saveViewport(camera.viewport, for: boardID)
+    }
+
+    func flush() {
+        canvas?.endEditing()
+        flushViewport()
+        if let work = indexFlushWork {
+            work.cancel()
+            indexFlushWork = nil
+            store.flushIndex()
+        }
+    }
+
+    private func scheduleIndexFlush() {
+        indexFlushWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.indexFlushWork = nil
+            self?.store.flushIndex()
+        }
+        indexFlushWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    func rename(to rawTitle: String) {
+        guard !isReadOnly else { return }
+        let clean = Validation.cleanTitle(rawTitle)
+        guard clean != (item?.title ?? "") else { return }
+        do {
+            try store.renameItem(boardID, to: clean, source: sourceToken)
+            item = store.item(boardID)
+        } catch {
+            services.report(error)
+        }
     }
 
     // MARK: Lookups (cached; never hit the store per frame)
@@ -237,7 +336,7 @@ final class BoardModel: ObservableObject {
     /// Applies a change to memory and the store and registers its inverse for undo. Every edit goes through here.
     @discardableResult
     func perform(_ raw: BoardChange, _ actionName: String) -> Bool {
-        guard !raw.isEmpty else { return false }
+        guard !isReadOnly, !raw.isEmpty else { return false }
         var change = raw
         do {
             change.upsertNodes = try change.upsertNodes.map(Validation.sanitizeNode)
@@ -256,6 +355,8 @@ final class BoardModel: ObservableObject {
             return false
         }
         pruneSelection()
+        rebuildOutline()
+        scheduleIndexFlush()
         canvas?.contentChanged()
         return true
     }
@@ -288,6 +389,7 @@ final class BoardModel: ObservableObject {
 
     @discardableResult
     func addNode(_ kind: NodeKind, at point: CGPoint? = nil, centered: Bool = true, edit: Bool = true, configure: (inout BoardNode) -> Void = { _ in }) -> UUID? {
+        guard !isReadOnly else { return nil }
         let size: CGSize
         switch kind {
         case .sticky: size = CGSize(width: 180, height: 120)
@@ -316,9 +418,10 @@ final class BoardModel: ObservableObject {
         return node.id
     }
 
-    func nodes(for attachments: [Attachment], at point: CGPoint) {
+    private static func makeAttachmentNodes(for attachments: [Attachment], at point: CGPoint, startZ: Int, existing: [BoardNode], snap: Bool) -> [BoardNode] {
         var created: [BoardNode] = []
         var cursor = point
+        var all = existing
         for a in attachments {
             var node: BoardNode
             switch a.category {
@@ -335,11 +438,21 @@ final class BoardModel: ObservableObject {
                 node = BoardNode(kind: .file, x: cursor.x, y: cursor.y, width: 250, height: 64)
             }
             node.attachmentID = a.id
-            node.z = nextZ + created.count
-            let o = freeOrigin(CGPoint(x: node.x, y: node.y)); node.x = o.x; node.y = o.y
+            node.z = startZ + created.count
+            var p = CGPoint(x: node.x, y: node.y)
+            while all.contains(where: { abs($0.x - p.x) < 8 && abs($0.y - p.y) < 8 }) { p.x += 24; p.y += 24 }
+            if snap { p = CGPoint(x: BoardGeometry.snap(p.x), y: BoardGeometry.snap(p.y)) }
+            node.x = p.x; node.y = p.y
             created.append(node)
+            all.append(node)
             cursor.x += 28; cursor.y += 28
         }
+        return created
+    }
+
+    func nodes(for attachments: [Attachment], at point: CGPoint) {
+        guard !isReadOnly else { return }
+        let created = Self.makeAttachmentNodes(for: attachments, at: point, startZ: nextZ, existing: document.nodes, snap: snapToGrid)
         guard !created.isEmpty, perform(BoardChange(upsertNodes: created), created.count == 1 ? "Add File" : "Add Files") else { return }
         select(Set(created.map(\.id)))
     }
@@ -347,6 +460,7 @@ final class BoardModel: ObservableObject {
     /// Turns pasteboard contents into cards at `point` (board coordinates). Used by drop and paste.
     @discardableResult
     func insert(from pasteboard: NSPasteboard, at point: CGPoint) -> Bool {
+        guard !isReadOnly else { return false }
         if let data = pasteboard.data(forType: BoardPasteboard.nodes), let clip = try? JSONDecoder().decode(BoardClip.self, from: data), !clip.nodes.isEmpty {
             paste(clip, at: point)
             return true
@@ -355,10 +469,20 @@ final class BoardModel: ObservableObject {
             return addNoteReference(id, at: point)
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            Task { [weak self] in
-                guard let self else { return }
-                let imported = await self.services.importFiles(urls)
-                self.nodes(for: imported, at: point)
+            let targetBoardID = boardID
+            let services = self.services
+            let snap = snapToGrid
+            Task { @MainActor [weak self] in
+                let imported = await services.importFiles(urls)
+                guard !imported.isEmpty else { return }
+                if let self, self.canvas?.window != nil {
+                    self.nodes(for: imported, at: point)
+                } else if let board = try? services.store.board(targetBoardID), board.item.trashedAt == nil {
+                    let startZ = (board.document.nodes.map(\.z).max() ?? 0) + 1
+                    let created = Self.makeAttachmentNodes(for: imported, at: point, startZ: startZ, existing: board.document.nodes, snap: snap)
+                    try? services.store.applyBoardChange(BoardChange(upsertNodes: created), to: targetBoardID)
+                    services.store.flushIndex()
+                }
             }
             return true
         }
@@ -399,6 +523,7 @@ final class BoardModel: ObservableObject {
     }
 
     func copySelection() {
+        canvas?.endEditing()
         guard !selection.isEmpty else { return }
         let clip = clip(for: selection)
         let pb = NSPasteboard.general
@@ -537,10 +662,11 @@ final class BoardModel: ObservableObject {
             let edges = document.edges.filter { selectedEdges.contains($0.id) }.map { e -> BoardEdge in var m = e; m.directed.toggle(); return m }
             perform(BoardChange(upsertEdges: edges), "Toggle Arrow")
         case .duplicate:
-            guard !selection.isEmpty else { return }
+            canvas?.endEditing()
+            guard !isReadOnly, !selection.isEmpty else { return }
             paste(clip(for: selection), at: nil)
         case .delete:
-            guard !selection.isEmpty || !selectedEdges.isEmpty else { return }
+            guard !isReadOnly, !selection.isEmpty || !selectedEdges.isEmpty else { return }
             let count = selection.count + selectedEdges.count
             perform(BoardChange(deleteNodeIDs: Array(selection), deleteEdgeIDs: Array(selectedEdges)), count == 1 ? "Delete" : "Delete \(count) Items")
         case .selectAll: select(Set(document.nodes.map(\.id)))
@@ -567,16 +693,32 @@ final class BoardModel: ObservableObject {
         case .toggleMinimap: showMinimap.toggle()
         case .toggleGrid: showGrid.toggle()
         case .toggleSnap: snapToGrid.toggle()
-        case .exportPNG: export(.png)
-        case .exportPDF: export(.pdf)
-        case .exportJSON: export(.json)
-        case .exportMarkdown: export(.markdown)
-        case .noteFromSelection: createNote(asTasks: false)
-        case .tasksFromSelection: createNote(asTasks: true)
+        case .exportPNG: canvas?.endEditing(); export(.png)
+        case .exportPDF: canvas?.endEditing(); export(.pdf)
+        case .exportJSON: canvas?.endEditing(); export(.json)
+        case .exportMarkdown: canvas?.endEditing(); export(.markdown)
+        case .noteFromSelection: canvas?.endEditing(); createNote(asTasks: false)
+        case .tasksFromSelection: canvas?.endEditing(); createNote(asTasks: true)
+        case .focusTitle:
+            guard !isReadOnly else { return }
+            canvas?.endEditing()
+            titleFocusRequest &+= 1
         }
     }
 
     func isEnabled(_ command: BoardCommand) -> Bool {
+        if isReadOnly {
+            switch command {
+            case .zoomIn, .zoomOut, .zoomToFit, .resetZoom, .selectAll,
+                 .toggleOutline, .toggleMinimap, .toggleGrid, .toggleSnap,
+                 .exportJSON:
+                return true
+            case .exportPNG, .exportPDF, .exportMarkdown:
+                return !document.nodes.isEmpty
+            default:
+                return false
+            }
+        }
         switch command {
         case .duplicate, .bringToFront, .sendToBack: return !selection.isEmpty
         case .delete: return !selection.isEmpty || !selectedEdges.isEmpty
@@ -659,14 +801,14 @@ final class BoardModel: ObservableObject {
             if let id = node.targetItemID, let target = lookupItem(id), target.trashedAt == nil { services.openItem(id) }
             else { services.notice("The note this card linked to is no longer available. You can delete the card or keep it as a reminder.") }
         case .media, .image:
-            if let id = node.attachmentID, lookupAttachment(id) != nil { services.previewAttachmentID = id } else { canvas?.beginEditing(nodeID: node.id) }
+            if let id = node.attachmentID, lookupAttachment(id) != nil { services.openPreview(id, from: canvas?.window) } else if !isReadOnly { canvas?.beginEditing(nodeID: node.id) }
         case .file:
             if let id = node.attachmentID, let a = lookupAttachment(id) { services.openExternally(a) }
         case .link:
             if let safe = Validation.safeLink(node.url), let url = URL(string: safe), ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url) }
-            else { canvas?.beginEditing(nodeID: node.id) }
+            else if !isReadOnly { canvas?.beginEditing(nodeID: node.id) }
         default:
-            canvas?.beginEditing(nodeID: node.id)
+            if !isReadOnly { canvas?.beginEditing(nodeID: node.id) }
         }
     }
 
@@ -732,14 +874,19 @@ final class BoardModel: ObservableObject {
         } catch { services.report(error) }
     }
 
-    /// Export loads thumbnails synchronously from the cache directory when they are not in memory yet.
+    /// Export loads bounded thumbnails from cache or ImageIO (never decoding full raw bitmaps into RAM).
     func exportResources() -> BoardRenderResources {
         var r = resources
         let thumbnails = services.thumbnails, store = self.store
         r.thumbnail = { id in
             if let hit = thumbnails.cached(id, maxPixel: 480) { return hit }
             guard let a = store.attachment(id), let url = store.resolve(a).url, a.category == .image else { return nil }
-            return NSImage(contentsOf: url)
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                         kCGImageSourceCreateThumbnailWithTransform: true,
+                                         kCGImageSourceThumbnailMaxPixelSize: 1600]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
         return r
     }

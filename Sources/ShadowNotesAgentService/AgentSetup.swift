@@ -74,18 +74,59 @@ public enum AgentSetup {
 
     static func executableVersion(_ url: URL) -> String? {
         guard FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        var st = stat()
+        guard stat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        // Refuse to execute group- or world-writable binaries or files owned by an untrusted user.
+        guard (st.st_mode & 0o022) == 0, st.st_uid == getuid() || st.st_uid == 0 else { return "" }
         let p = Process()
         p.executableURL = url
         p.arguments = ["--version"]
         let pipe = Pipe()
-        p.standardOutput = pipe; p.standardError = Pipe(); p.standardInput = FileHandle.nullDevice
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        let terminated = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in terminated.signal() }
         guard (try? p.run()) != nil else { return "" }
-        let deadline = Date().addingTimeInterval(4)
-        while p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        if p.isRunning { p.terminate(); return "" }
-        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        final class OutputBox: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+        }
+        let output = OutputBox()
+        let readerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            let handle = pipe.fileHandleForReading
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            let fd = handle.fileDescriptor
+            while true {
+                let n = Darwin.read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    output.lock.withLock {
+                        if output.data.count < 8_192 {
+                            output.data.append(buffer, count: min(n, 8_192 - output.data.count))
+                        }
+                    }
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            readerDone.signal()
+        }
+        if terminated.wait(timeout: .now() + 4) == .timedOut {
+            p.terminate()
+            if terminated.wait(timeout: .now() + 0.3) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+            }
+            p.waitUntilExit()
+            _ = readerDone.wait(timeout: .now() + 0.5)
+            return ""
+        }
+        _ = readerDone.wait(timeout: .now() + 0.5)
+        let out = String(decoding: output.lock.withLock { output.data }, as: UTF8.self)
         // First dotted number, e.g. "grok 1.0.116 (d45b…) [stable]" → "1.0.116".
-        let token = out.split(whereSeparator: { $0 == " " || $0 == "\n" }).first { $0.first?.isNumber == true && $0.contains(".") }
+        let token = out.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }).first { $0.first?.isNumber == true && $0.contains(".") }
         return token.map(String.init) ?? ""
     }
 
@@ -101,16 +142,16 @@ public enum AgentSetup {
             let app = bundleVersion(named: "Grok Bot", expectedID: nil, in: env)
             if app.found { components.append(Component(name: "Grok Bot app", version: app.version, support: .mcpUnverified)) }
             guard !components.isEmpty else {
-                return Detection(preset: preset, installed: false, version: nil, detail: "Grok Bot was not found on this Mac. You can still create a connection and paste the setup into Grok Bot later; ShadowNotes will show it as connected only after a real handshake.",
+                return Detection(preset: preset, installed: false, version: nil, detail: "Grok Bot was not found on this Mac. You can still create a connection and paste the setup into Grok Bot later; ShadowNotes will show it as connected only after a real handshake and a successful notebook list or search.",
                                  support: .notInstalled, components: [])
             }
             let best: Support = components.contains { $0.support == .verifiedMCP } ? .verifiedMCP : .mcpUnverified
             var parts: [String] = []
             for c in components {
                 switch (c.name, c.support) {
-                case ("Grok CLI", .verifiedMCP): parts.append("Grok CLI \(c.version ?? "") is installed. ShadowNotes' connector was tested with this version using `grok mcp`.")
+                case ("Grok CLI", .verifiedMCP): parts.append("Grok CLI \(c.version ?? "") is installed. ShadowNotes' connector was tested with this version using grok mcp.")
                 case ("Grok CLI", _): parts.append("Grok CLI \(c.version ?? "(unknown version)") is installed. It supports MCP servers, but this version has not been tested with ShadowNotes.")
-                default: parts.append("The Grok Bot app \(c.version ?? "") is installed. It reads MCP servers from an `mcpServers` JSON file; ShadowNotes has not verified a handshake with the app itself.")
+                default: parts.append("The Grok Bot app \(c.version ?? "") is installed. It reads MCP servers from an mcpServers JSON file; ShadowNotes has not verified a handshake with the app itself.")
                 }
             }
             return Detection(preset: preset, installed: true, version: components.first?.version, detail: parts.joined(separator: " "), support: best, components: components)
@@ -122,7 +163,7 @@ public enum AgentSetup {
                                  support: .notInstalled, components: [])
             }
             return Detection(preset: preset, installed: true, version: app.version,
-                             detail: "Muse \(app.version ?? "") is installed, but it offers no connector ShadowNotes can use (no MCP or local tool support was found). Use “Copy for Muse” to paste selected content into Muse yourself. If Muse adds MCP support, the generic setup below will work.",
+                             detail: "Muse \(app.version ?? "") is installed, but it offers no connector ShadowNotes can use (no MCP or local tool support was found). Use “Send to an Agent” to paste selected content into Muse yourself. If Muse adds MCP support, the generic setup below will work.",
                              support: .manualOnly, components: [Component(name: "Muse app", version: app.version, support: .manualOnly)])
 
         case .hermes:
@@ -131,7 +172,7 @@ public enum AgentSetup {
             if let exe = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
                 let v = executableVersion(exe).flatMap { $0.isEmpty ? nil : $0 }
                 return Detection(preset: preset, installed: true, version: v,
-                                 detail: "A `hermes` command \(v ?? "") is installed. ShadowNotes has not tested it; if your Hermes supports MCP stdio servers, the generic setup below should work, and the card turns to Connected only after a real handshake.",
+                                 detail: "A hermes command \(v ?? "") is installed. ShadowNotes has not tested it; if your Hermes supports MCP stdio servers, the generic setup below should work, and the card turns to Connected only after a real handshake and a successful notebook list or search.",
                                  support: .mcpUnverified, components: [Component(name: "hermes command", version: v, support: .mcpUnverified)])
             }
             if app.found {
@@ -224,7 +265,7 @@ public enum AgentSetup {
             let cliVerified = grokCLIVerified ?? (detect(.grokBot).components.first { $0.name == "Grok CLI" }?.support == .verifiedMCP)
             return [
                 Snippet(id: "grok-add", title: "Grok CLI — one command", language: "bash", text: grokAdd,
-                        destinationHint: "Paste into Terminal. It adds ShadowNotes to ~/.grok/config.toml; then run `grok mcp list-tools \(name)` to check.",
+                        destinationHint: "Paste into Terminal. It adds ShadowNotes to ~/.grok/config.toml; then run grok mcp list-tools \(name) to check.",
                         verified: cliVerified, note: cliVerified ? "Tested with Grok CLI 1.0.116: the CLI started the helper, completed the MCP handshake and listed all 13 tools."
                             : "Grok CLI supports this command, but the installed version has not been tested with ShadowNotes."),
                 Snippet(id: "grok-toml", title: "Grok CLI — config file", language: "toml", text: toml,
@@ -242,7 +283,7 @@ public enum AgentSetup {
         case .muse:
             return [
                 Snippet(id: "muse-manual", title: "Muse — manual copy", language: "text",
-                        text: "Muse has no connector ShadowNotes can use.\n\n1. In a note or board, select what you want to share.\n2. Choose Send to Agent → Muse → Copy.\n3. Paste into Muse.\n4. To bring an answer back, copy it and paste it into a note.\n\nNothing is sent anywhere until you paste it yourself.",
+                        text: "Muse has no connector ShadowNotes can use.\n\n1. In a note or board, select what you want to share.\n2. Choose Send to an Agent → Muse → Copy.\n3. Paste into Muse.\n4. To bring an answer back, copy it and paste it into a note.\n\nNothing is sent anywhere until you paste it yourself.",
                         destinationHint: "No configuration needed.", verified: true,
                         note: "This is a copy-and-paste workflow, not a live connection, so this card never shows Connected."),
                 generic,
@@ -329,10 +370,17 @@ public enum KeychainStore {
     }
 
     public static func save(token: String, account: String, service: String = KeychainStore.service) throws {
-        SecItemDelete(query(account, service: service) as CFDictionary)
-        var attributes = query(account, service: service)
-        attributes[kSecValueData as String] = Data(token.utf8)
-        attributes[kSecAttrLabel as String] = "ShadowNotes agent connection"
+        let q = query(account, service: service)
+        let updates: [String: Any] = [
+            kSecValueData as String: Data(token.utf8),
+            kSecAttrLabel as String: "ShadowNotes agent connection",
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        ]
+        let updated = SecItemUpdate(q as CFDictionary, updates as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw KeychainError(status: updated) }
+        var attributes = q
+        for (k, v) in updates { attributes[k] = v }
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }

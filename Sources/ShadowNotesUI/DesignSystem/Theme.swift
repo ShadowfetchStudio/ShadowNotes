@@ -18,21 +18,21 @@ public enum Theme {
     public enum NS {
         /// Interactive accent. Warm gold on graphite; a deep bronze on ivory so it stays readable (≥ 4.5:1).
         public static let accent = dynamic(light: 0x7A5514, dark: 0xE5BD76, lightHC: 0x573B08, darkHC: 0xF4D89F)
-        /// Decorative gold for fills and marks that do not carry text.
-        public static let gold = dynamic(light: 0xC9983F, dark: 0xE5BD76)
+        /// Decorative gold for fills and marks that do not carry text; darkened in light mode to meet 3:1 UI contrast.
+        public static let gold = dynamic(light: 0x9E6E1A, dark: 0xE5BD76, lightHC: 0x7A5514, darkHC: 0xF4D89F)
         public static let paper = dynamic(light: 0xFBF8F1, dark: 0x17181C)
         public static let sidebar = dynamic(light: 0xF1ECE1, dark: 0x101115)
         public static let list = dynamic(light: 0xF7F3EA, dark: 0x1A1B20)
         public static let card = dynamic(light: 0xFFFFFF, dark: 0x1E2026)
         public static let ink = dynamic(light: 0x1E2026, dark: 0xEAE6DD, lightHC: 0x000000, darkHC: 0xFFFFFF)
-        public static let secondaryInk = dynamic(light: 0x5E5A52, dark: 0xA39F96, lightHC: 0x2B2924, darkHC: 0xD8D4CA)
-        public static let tertiaryInk = dynamic(light: 0x8C877C, dark: 0x77746D, lightHC: 0x4A463F, darkHC: 0xBAB6AD)
-        public static let separator = dynamic(light: 0xE2DCCD, dark: 0x2A2C33, lightHC: 0x8C877C, darkHC: 0x77746D)
+        public static let secondaryInk = dynamic(light: 0x4F4B44, dark: 0xB8B4AA, lightHC: 0x2B2924, darkHC: 0xE0DCD2)
+        public static let tertiaryInk = dynamic(light: 0x645F57, dark: 0xA09C93, lightHC: 0x3D3A34, darkHC: 0xC9C5BC)
+        public static let separator = dynamic(light: 0xDDD6C5, dark: 0x2E3038, lightHC: 0x8C877C, darkHC: 0x77746D)
         public static let highlight = dynamic(light: 0xFBE5A0, dark: 0x6A5220)
         public static let codeBackground = dynamic(light: 0xF0EBDF, dark: 0x22242A)
         public static let selection = dynamic(light: 0xEADFC4, dark: 0x3A3324)
         public static let danger = dynamic(light: 0xA3302A, dark: 0xF08A80)
-        public static let success = dynamic(light: 0x2F6B3C, dark: 0x8BCB95)
+        public static let success = dynamic(light: 0x2A6336, dark: 0x8BCB95)
         public static let canvas = dynamic(light: 0xF6F2E8, dark: 0x131417)
         public static let canvasDot = dynamic(light: 0xD9D2C0, dark: 0x2C2E35)
     }
@@ -54,17 +54,49 @@ public enum Theme {
     public static let success = Color(nsColor: NS.success)
     public static let canvas = Color(nsColor: NS.canvas)
 
-    /// Board card styles, keyed by `BoardPalette.keys`.
-    public struct CardStyle { public let fill: NSColor; public let stroke: NSColor; public let text: NSColor }
+    /// Board card styles, keyed by `BoardPalette.keys`. Every text, secondary text and accent token meets WCAG AA ≥ 4.5:1 on its fill.
+    public struct CardStyle {
+        public let fill: NSColor
+        public let stroke: NSColor
+        public let text: NSColor
+        public let secondaryText: NSColor
+        public let accent: NSColor
+    }
 
     public static func cardStyle(_ key: String) -> CardStyle {
         switch key {
-        case "gold": return CardStyle(fill: dynamic(light: 0xFBEBC2, dark: 0x4A3B1C), stroke: dynamic(light: 0xD9B25C, dark: 0xA88945), text: NS.ink)
-        case "sage": return CardStyle(fill: dynamic(light: 0xDDEBD9, dark: 0x25382A), stroke: dynamic(light: 0x9DBF97, dark: 0x4E7A58), text: NS.ink)
-        case "sky": return CardStyle(fill: dynamic(light: 0xD9E8F5, dark: 0x1F3344), stroke: dynamic(light: 0x93B7D6, dark: 0x47708F), text: NS.ink)
-        case "rose": return CardStyle(fill: dynamic(light: 0xF6DDDA, dark: 0x45282A), stroke: dynamic(light: 0xDDA39E, dark: 0x8C5257), text: NS.ink)
-        case "graphite": return CardStyle(fill: dynamic(light: 0x2A2C33, dark: 0x0C0D10), stroke: dynamic(light: 0x1E2026, dark: 0x4A4D57), text: dynamic(light: 0xF3EFE6, dark: 0xEAE6DD))
-        default: return CardStyle(fill: NS.card, stroke: NS.separator, text: NS.ink)
+        case "gold":
+            return CardStyle(fill: dynamic(light: 0xFBEBC2, dark: 0x4A3B1C),
+                             stroke: dynamic(light: 0xD9B25C, dark: 0xA88945),
+                             text: NS.ink,
+                             secondaryText: dynamic(light: 0x524E47, dark: 0xCFCAC0),
+                             accent: dynamic(light: 0x7A5514, dark: 0xF0CC88))
+        case "sage":
+            return CardStyle(fill: dynamic(light: 0xDDEBD9, dark: 0x25382A),
+                             stroke: dynamic(light: 0x9DBF97, dark: 0x4E7A58),
+                             text: NS.ink,
+                             secondaryText: dynamic(light: 0x454D44, dark: 0xB8C4B9),
+                             accent: dynamic(light: 0x2F5E38, dark: 0xE5BD76))
+        case "sky":
+            return CardStyle(fill: dynamic(light: 0xD9E8F5, dark: 0x1F3344),
+                             stroke: dynamic(light: 0x93B7D6, dark: 0x47708F),
+                             text: NS.ink,
+                             secondaryText: dynamic(light: 0x3E4C59, dark: 0xB5C4D1),
+                             accent: dynamic(light: 0x29567A, dark: 0xE5BD76))
+        case "rose":
+            return CardStyle(fill: dynamic(light: 0xF6DDDA, dark: 0x45282A),
+                             stroke: dynamic(light: 0xDDA39E, dark: 0x8C5257),
+                             text: NS.ink,
+                             secondaryText: dynamic(light: 0x574443, dark: 0xD4BFC0),
+                             accent: dynamic(light: 0x8F2D27, dark: 0xF0CC88))
+        case "graphite":
+            return CardStyle(fill: dynamic(light: 0x2A2C33, dark: 0x0C0D10),
+                             stroke: dynamic(light: 0x1E2026, dark: 0x4A4D57),
+                             text: dynamic(light: 0xF3EFE6, dark: 0xEAE6DD),
+                             secondaryText: dynamic(light: 0xC6C2B8, dark: 0xB4B0A6),
+                             accent: dynamic(light: 0xE5BD76, dark: 0xE5BD76))
+        default:
+            return CardStyle(fill: NS.card, stroke: NS.separator, text: NS.ink, secondaryText: NS.secondaryInk, accent: NS.accent)
         }
     }
 

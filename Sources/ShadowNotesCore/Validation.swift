@@ -15,6 +15,7 @@ public enum Limits {
     public static let maxTagLength = 60
     public static let maxTagsPerItem = 50
     public static let maxNodesPerBoard = 20_000
+    public static let maxEdgesPerBoard = 50_000
     public static let maxNodeTextLength = 20_000
     public static let maxEdgeLabelLength = 200
     public static let maxFilenameLength = 200
@@ -92,21 +93,53 @@ public enum Validation {
                 r.link = safeLink(r.link)
                 return r.text.isEmpty ? nil : r
             }
-            let length = b.runs.reduce(0) { $0 + $1.text.count } + b.code.count
-            guard length <= Limits.maxBlockTextLength else {
+            let runLength = b.runs.reduce(0) { $0 + $1.text.count }
+            b.code = b.kind == .code ? b.code.replacingOccurrences(of: "\u{0}", with: "") : ""
+            guard runLength + b.code.count <= Limits.maxBlockTextLength else {
                 throw ValidationError("too_large", "A single block can hold at most \(Limits.maxBlockTextLength) characters.")
             }
-            if b.kind == .link { b.url = safeLink(b.url) ?? "" } else if !b.url.isEmpty { b.url = safeLink(b.url) ?? "" }
+            if b.kind == .link {
+                b.url = safeLink(b.url) ?? ""
+                b.linkTitle = String(b.linkTitle.replacingOccurrences(of: "\u{0}", with: "").prefix(500))
+                b.linkSummary = String(b.linkSummary.replacingOccurrences(of: "\u{0}", with: "").prefix(2_000))
+            } else {
+                b.url = b.url.isEmpty ? "" : (safeLink(b.url) ?? "")
+                b.linkTitle = ""
+                b.linkSummary = ""
+            }
             if b.kind == .table {
-                let cells = b.table.reduce(0) { $0 + $1.count }
-                guard cells <= Limits.maxTableCells else { throw ValidationError("too_large", "Tables can hold at most \(Limits.maxTableCells) cells.") }
                 let width = max(1, b.table.map(\.count).max() ?? 1)
-                b.table = b.table.isEmpty ? [[""]] : b.table.map { $0 + Array(repeating: "", count: width - $0.count) }
+                let rowCount = max(1, b.table.count)
+                let (paddedCells, overflow) = rowCount.multipliedReportingOverflow(by: width)
+                guard !overflow, paddedCells <= Limits.maxTableCells else {
+                    throw ValidationError("too_large", "Tables can hold at most \(Limits.maxTableCells) cells.")
+                }
+                var totalTableChars = 0
+                let normalizedRows: [[String]] = try (b.table.isEmpty ? [[""]] : b.table).map { row in
+                    var out: [String] = []
+                    out.reserveCapacity(width)
+                    for cell in row {
+                        let clean = cell.replacingOccurrences(of: "\u{0}", with: "")
+                        totalTableChars += clean.count
+                        guard totalTableChars <= Limits.maxBlockTextLength else {
+                            throw ValidationError("too_large", "A single block can hold at most \(Limits.maxBlockTextLength) characters.")
+                        }
+                        out.append(clean)
+                    }
+                    if out.count < width { out.append(contentsOf: repeatElement("", count: width - out.count)) }
+                    return out
+                }
+                b.table = normalizedRows
             } else { b.table = [] }
             if !b.kind.isText { b.runs = [] }
-            if b.kind != .code { b.code = ""; b.language = b.kind == .code ? b.language : "" }
-            b.language = String(b.language.prefix(40))
-            b.caption = String(b.caption.prefix(2_000)); b.altText = String(b.altText.prefix(2_000))
+            b.language = b.kind == .code ? String(b.language.replacingOccurrences(of: "\u{0}", with: "").prefix(40)) : ""
+            if b.kind.isMedia {
+                b.caption = String(b.caption.replacingOccurrences(of: "\u{0}", with: "").prefix(2_000))
+                b.altText = String(b.altText.replacingOccurrences(of: "\u{0}", with: "").prefix(2_000))
+            } else {
+                b.caption = ""
+                b.altText = ""
+            }
             return b
         }
     }

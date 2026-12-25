@@ -25,6 +25,7 @@ private struct MainWindowContent: View {
     @SceneStorage("columns") private var savedColumns = "all"
     @State private var columns: NavigationSplitViewVisibility = .all
     @State private var window: NSWindow?
+    @State private var previewAttachmentID: UUID?
     @State private var restored = false
     @State private var showWelcome = !Preferences.welcomeDismissed
 
@@ -43,8 +44,17 @@ private struct MainWindowContent: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .appCommand)) { note in handle(note) }
             .onReceive(NotificationCenter.default.publisher(for: .showWelcomeAgain)) { _ in showWelcome = true }
+            .onReceive(NotificationCenter.default.publisher(for: .openAttachmentPreview, object: services)) { note in
+                guard let id = note.userInfo?["attachmentID"] as? UUID else { return }
+                let target = note.userInfo?["window"] as? NSWindow
+                if target === window || (target == nil && window?.isKeyWindow == true) { previewAttachmentID = id }
+            }
             .onOpenURL { url in if let id = ItemLink.itemID(from: url.absoluteString) { model.open(id) } }
             .focusedSceneValue(\.appModel, model)
+            .focusedSceneValue(\.appServices, services)
+            .focusedSceneValue(\.activeItemID, model.openID)
+            .focusedSceneValue(\.activeItemKind, model.openKind)
+            .focusedSceneValue(\.activeItemIsTrashed, model.isTrash && !model.isSearching)
     }
 
     private func saveColumns(_ value: NavigationSplitViewVisibility) {
@@ -87,7 +97,7 @@ private struct MainWindowContent: View {
             .padding(16)
         }
         .background(WindowAccessor(window: $window))
-        .modifier(MainDialogs(model: model))
+        .modifier(MainDialogs(model: model, previewAttachmentID: $previewAttachmentID))
     }
 
     @ViewBuilder private var workspace: some View {
@@ -105,7 +115,15 @@ private struct MainWindowContent: View {
         .background(Theme.paper)
     }
 
-    private func claimServices() { services.openItem = { [weak model] id in model?.open(id) } }
+    private func claimServices() {
+        services.openItem = { [weak model, weak window] id in
+            model?.open(id)
+            if let window {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
 
     private func restore() {
         guard !restored else { return }
@@ -135,7 +153,7 @@ private struct MainWindowContent: View {
         case .gridView: model.viewMode = .grid
         case .toggleFavorite: model.toggleFavorite(Array(model.selection))
         case .togglePinned: model.togglePinned(Array(model.selection))
-        case .moveToTrash: if !model.isTrash { model.trash(Array(model.selection)) }
+        case .moveToTrash: if !(model.isTrash && !model.isSearching) { model.trash(Array(model.selection)) }
         case .duplicate: if let id = model.openID { model.duplicate(id) }
         case .openInNewWindow: if let id = model.openID { openWindow(value: id) }
         case .agentInbox: openWindow(id: "agent-inbox")
@@ -149,12 +167,13 @@ private struct MainWindowContent: View {
 struct MainDialogs: ViewModifier {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var services: AppServices
+    @Binding var previewAttachmentID: UUID?
 
     func body(content: Content) -> some View {
         content
         .sheet(isPresented: $model.showTemplateChooser) { TemplateChooser { model.newBoard($0) } }
         .sheet(isPresented: $model.showShortcuts) { ShortcutsView() }
-        .sheet(item: Binding(get: { services.previewAttachmentID.map(IdentifiedID.init) }, set: { services.previewAttachmentID = $0?.id })) { MediaPreviewView(attachmentID: $0.id) }
+        .sheet(item: Binding(get: { previewAttachmentID.map(IdentifiedID.init) }, set: { previewAttachmentID = $0?.id })) { MediaPreviewView(attachmentID: $0.id) }
         .alert("Delete permanently?", isPresented: Binding(get: { model.confirmDelete != nil }, set: { if !$0 { model.confirmDelete = nil } })) {
             Button("Delete", role: .destructive) { if let ids = model.confirmDelete { model.deletePermanently(ids) } }
             Button("Cancel", role: .cancel) {}
@@ -186,8 +205,16 @@ public extension Notification.Name {
 }
 
 struct AppModelKey: FocusedValueKey { typealias Value = AppModel }
+struct AppServicesKey: FocusedValueKey { typealias Value = AppServices }
+struct ActiveItemIDKey: FocusedValueKey { typealias Value = UUID }
+struct ActiveItemKindKey: FocusedValueKey { typealias Value = ItemKind }
+struct ActiveItemIsTrashedKey: FocusedValueKey { typealias Value = Bool }
 extension FocusedValues {
     var appModel: AppModel? { get { self[AppModelKey.self] } set { self[AppModelKey.self] = newValue } }
+    var appServices: AppServices? { get { self[AppServicesKey.self] } set { self[AppServicesKey.self] = newValue } }
+    var activeItemID: UUID? { get { self[ActiveItemIDKey.self] } set { self[ActiveItemIDKey.self] = newValue } }
+    var activeItemKind: ItemKind? { get { self[ActiveItemKindKey.self] } set { self[ActiveItemKindKey.self] = newValue } }
+    var activeItemIsTrashed: Bool? { get { self[ActiveItemIsTrashedKey.self] } set { self[ActiveItemIsTrashedKey.self] = newValue } }
 }
 
 /// Set at launch so the first window opens straight into the starter note.
@@ -374,9 +401,14 @@ struct ItemListView: View {
             let group = DispatchGroup()
             for p in providers {
                 group.enter()
-                _ = p.loadObject(ofClass: URL.self) { url, _ in if let url { DispatchQueue.main.async { urls.append(url) } }; group.leave() }
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    DispatchQueue.main.async {
+                        if let url { urls.append(url) }
+                        group.leave()
+                    }
+                }
             }
-            group.notify(queue: .main) { DispatchQueue.main.async { if !urls.isEmpty { model.newNote(withFiles: urls) } } }
+            group.notify(queue: .main) { if !urls.isEmpty { model.newNote(withFiles: urls) } }
             return true
         }
         .overlay { if fileDropTargeted { RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.accent, lineWidth: 2).padding(4).allowsHitTesting(false) } }
@@ -409,8 +441,8 @@ struct ItemListView: View {
                 Menu {
                     Picker("Sort By", selection: $model.sort) { ForEach(ItemSort.allCases, id: \.self) { Text($0.label).tag($0) } }.pickerStyle(.inline)
                 } label: { Label("Sort", systemImage: "arrow.up.arrow.down").labelStyle(.iconOnly) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Sort").accessibilityLabel("Sort")
-                .disabled(model.isSearching)
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("Sort").accessibilityLabel("Sort").accessibilityValue(model.sort.label)
+                .disabled(model.isSearching || model.currentScope == nil)
                 Button { model.viewMode = model.viewMode == .list ? .grid : .list } label: {
                     Image(systemName: model.viewMode == .list ? "square.grid.2x2" : "list.bullet")
                 }
@@ -422,7 +454,7 @@ struct ItemListView: View {
     }
 
     private var countSummary: String {
-        let n = model.items.count
+        let n = model.displayedItems.count
         return "\(n) item\(n == 1 ? "" : "s")"
     }
     private var resultSummary: String {
@@ -430,10 +462,17 @@ struct ItemListView: View {
         return hits.isEmpty ? "No results" : "\(hits.count) result\(hits.count == 1 ? "" : "s")"
     }
 
+    private var supportsScopedSearch: Bool {
+        switch model.currentScope {
+        case .notebook, .inbox, .favorites, .boards, .tag: return true
+        default: return false
+        }
+    }
+
     private var filters: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                if model.currentScope != .allNotes, model.currentScope != nil {
+                if supportsScopedSearch {
                     Picker("", selection: $model.searchEverywhere) {
                         Text("Everywhere").tag(true)
                         Text(model.scopeTitle).tag(false)
@@ -445,8 +484,9 @@ struct ItemListView: View {
                     Button("Any Kind") { model.filterKind = nil }
                     Button("Notes") { model.filterKind = .note }
                     Button("Boards") { model.filterKind = .board }
-                }.fixedSize()
+                }.fixedSize().accessibilityLabel("Filter by kind").accessibilityValue(model.filterKind == nil ? "Any Kind" : (model.filterKind == .note ? "Notes" : "Boards"))
                 Menu(model.filterEdited.label) { ForEach(EditedWithin.allCases) { option in Button(option.label) { model.filterEdited = option } } }.fixedSize()
+                    .accessibilityLabel("Filter by date").accessibilityValue(model.filterEdited.label)
                 Toggle("Has attachments", isOn: $model.filterHasMedia).toggleStyle(.button)
                 Button("Save…") { collectionName = model.searchText; savingCollection = true }
                     .help("Save this search as a Smart Collection in the sidebar")
@@ -471,14 +511,18 @@ struct ItemListView: View {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 200), spacing: 10)], spacing: 10) {
                     ForEach(rows) { item in
-                        ItemCard(item: item, selected: model.selection.contains(item.id))
-                            .onTapGesture { tapCard(item.id) }
+                        ItemCard(item: item, selected: model.selection.contains(item.id), action: { tapCard(item.id) })
                             .contextMenu { ItemMenu(model: model, ids: model.ids(for: item.id), openWindow: { openWindow(value: $0) }) }
                             .onDrag { dragProvider(item) }
                     }
                 }
                 .padding(12)
             }
+            .onDeleteCommand {
+                if model.isTrash && !model.isSearching { model.confirmDelete = Array(model.selection) }
+                else { model.trash(Array(model.selection)) }
+            }
+            .accessibilityLabel("Notes and boards grid")
         } else {
             List(selection: $model.selection) {
                 ForEach(rows) { item in
@@ -493,7 +537,10 @@ struct ItemListView: View {
             .contextMenu(forSelectionType: UUID.self) { ids in
                 if !ids.isEmpty { ItemMenu(model: model, ids: Array(ids), openWindow: { openWindow(value: $0) }) }
             } primaryAction: { ids in if let id = ids.first, ids.count == 1 { openWindow(value: id) } }
-            .onDeleteCommand { if model.isTrash { model.confirmDelete = Array(model.selection) } else { model.trash(Array(model.selection)) } }
+            .onDeleteCommand {
+                if model.isTrash && !model.isSearching { model.confirmDelete = Array(model.selection) }
+                else { model.trash(Array(model.selection)) }
+            }
             .accessibilityLabel("Notes and boards")
         }
     }
@@ -600,23 +647,33 @@ struct ItemRow: View {
 struct ItemCard: View {
     let item: ItemSummary
     let selected: Bool
+    let action: () -> Void
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(Theme.paper)
-                if let id = item.thumbnailAttachmentID { AttachmentThumbnail(attachmentID: id, size: nil) }
-                else if item.kind == .board { Image(systemName: "rectangle.3.group").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.gold) }
-                else { Text(item.excerpt).font(.system(size: 10)).foregroundStyle(Theme.secondaryInk).padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading) }
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6).fill(Theme.paper)
+                    if let id = item.thumbnailAttachmentID { AttachmentThumbnail(attachmentID: id, size: nil) }
+                    else if item.kind == .board { Image(systemName: "rectangle.3.group").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.gold) }
+                    else { Text(item.excerpt).font(.system(size: 10)).foregroundStyle(Theme.secondaryInk).padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading) }
+                }
+                .frame(height: 92).clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 4) {
+                    Text(item.displayTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    Spacer(minLength: 0)
+                    if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 8.5)).foregroundStyle(Theme.tertiaryInk).accessibilityLabel("Pinned") }
+                    if item.isFavorite { Image(systemName: "star.fill").font(.system(size: 8.5)).foregroundStyle(Theme.gold).accessibilityLabel("Favorite") }
+                }
+                Text(ItemRow.dateText(item.modifiedAt)).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
             }
-            .frame(height: 92).clipShape(RoundedRectangle(cornerRadius: 6))
-            Text(item.displayTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
-            Text(ItemRow.dateText(item.modifiedAt)).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(selected ? Theme.accent : Theme.separator, lineWidth: selected ? 2 : 1))
+            .contentShape(Rectangle())
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
-        .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(selected ? Theme.accent : Theme.separator, lineWidth: selected ? 2 : 1))
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.kind == .board ? "Board" : "Note"): \(item.displayTitle), \(ItemRow.dateText(item.modifiedAt))\(item.isFavorite ? ", favorite" : "")\(item.isPinned ? ", pinned" : "")")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }
 }
@@ -650,12 +707,19 @@ struct ItemMenu: View {
     let openWindow: (UUID) -> Void
 
     var body: some View {
-        if model.isTrash {
+        if model.isTrash && !model.isSearching {
             Button("Restore") { model.restore(ids) }
             Button("Delete Permanently…") { model.confirmDelete = ids }
         } else {
             if ids.count == 1, let id = ids.first {
                 Button("Open in New Window") { openWindow(id) }
+                Button("Rename") {
+                    model.selection = [id]
+                    let isBoard = model.store.item(id)?.kind == .board
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        if isBoard { BoardCommand.focusTitle.post() } else { EditorCommand.focusTitle.post() }
+                    }
+                }
                 Button("Duplicate") { model.duplicate(id) }
                 Button("Copy Link") { model.copyLink(id) }
                 Divider()
@@ -684,7 +748,7 @@ struct MultiSelectionView: View {
             Image(systemName: "square.stack").font(.system(size: 34, weight: .light)).foregroundStyle(Theme.gold)
             Text("\(model.selection.count) items selected").font(.system(size: 18, weight: .semibold, design: .serif)).foregroundStyle(Theme.ink)
             HStack {
-                if model.isTrash {
+                if model.isTrash && !model.isSearching {
                     Button("Restore") { model.restore(Array(model.selection)) }
                     Button("Delete Permanently…") { model.confirmDelete = Array(model.selection) }
                 } else {
@@ -769,7 +833,7 @@ struct WelcomeCard: View {
             HStack {
                 Text("The Sample Notebook is only examples. Delete it anytime.").font(.system(size: 11)).foregroundStyle(Theme.tertiaryInk)
                 Spacer()
-                Button("Got It") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Got It") { dismiss() }
             }
         }
         .padding(16).frame(width: 340)
@@ -821,9 +885,9 @@ struct ShortcutsView: View {
         ("Everywhere", [("⌘N", "New note"), ("⌥⌘N", "New board"), ("⇧⌘N", "New notebook"), ("⌃⌘N", "Quick capture"), ("⌥⌘F", "Search all notes"),
                         ("⌃⌘S", "Show or hide the sidebar"), ("⌘,", "Settings"), ("⇧⌘A", "Agent suggestions"), ("⌘/", "This list")]),
         ("Notes", [("⇧⌘T", "Edit the title (or ↑ from the first line)"), ("⌘F", "Find in this note"), ("⌘B  ⌘I  ⌘U", "Bold, italic, underline"), ("⇧⌘H", "Highlight"), ("⌘K", "Add link"),
-                   ("⌥⌘1 – 3", "Headings"), ("⌥⌘0", "Plain text"), ("⇧⌘7  ⇧⌘8", "Numbered, bulleted list"), ("⇧⌘L", "Checklist"),
+                   ("⌥⌘1 – 3", "Headings"), ("⌥⌘0", "Plain text"), ("⇧⌘7  ⇧⌘8", "Numbered, bulleted list"), ("⇧⌘L", "Checklist"), ("⇧⌘↩", "Toggle checklist item"),
                    ("⇥  ⇧⇥", "Indent, outdent list item"), ("#, -, 1., [ ], >  then Space", "Start a heading, list, checklist or quote"), ("⇧⌘K", "Add files")]),
-        ("Boards", [("Double-click", "New card"), ("⌘-scroll or pinch", "Zoom"), ("Space-drag or scroll", "Pan"), ("⌘1", "Zoom to fit"), ("⌘0", "Actual size"), ("↩", "New card, or edit the selected one"), ("⇥", "Select the next card"), ("Arrow keys", "Move the selection"),
+        ("Boards", [("⇧⌘T", "Edit the board title"), ("Double-click", "New card"), ("⌘-scroll or pinch", "Zoom"), ("Space-drag or scroll", "Pan"), ("⌘1", "Zoom to fit"), ("⌘0", "Actual size"), ("↩", "New card, or edit the selected one"), ("⇥", "Select the next card"), ("Arrow keys", "Move the selection"),
                     ("⌘L", "Connect selected cards"), ("⌘D", "Duplicate"), ("⌫", "Delete selection")]),
     ]
     var body: some View {

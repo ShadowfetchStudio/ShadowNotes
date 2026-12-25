@@ -27,6 +27,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     private let token = "editor-" + UUID().uuidString
     private var isLoading = false
     private var dirty = false
+    var isUnmounted = false
     // A write's result becomes visible after its queue barrier or main-queue completion.
     private final class PendingWrite: @unchecked Sendable {
         var result: Result<ItemSummary, Error>?
@@ -243,7 +244,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         let model = embedModels[attachment.block.id] ?? EmbedModel(block: attachment.block, textView: textView, services: services)
         model.block = attachment.block
         embedModels[attachment.block.id] = model
-        let host = NSHostingView(rootView: EmbedContainerView(model: model, services: services))
+        let host = NSHostingView(rootView: EmbedContainerView(model: model))
         host.sizingOptions = []
         return host
     }
@@ -277,7 +278,20 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     // MARK: Commands
 
+    /// Persists imported blocks directly into `Store` when the user navigated away from this note before an async import finished.
+    static func appendBlocksDirectly(_ blocks: [ContentBlock], to noteID: UUID, in services: AppServices) {
+        guard !blocks.isEmpty else { return }
+        do {
+            let note = try services.store.note(noteID)
+            guard note.item.trashedAt == nil else { return }
+            _ = try services.store.saveNote(noteID, title: note.item.title, blocks: note.blocks + blocks, expectedRevision: note.item.revision)
+        } catch {
+            services.report(error)
+        }
+    }
+
     public func attachFiles() {
+        guard item?.trashedAt == nil else { return }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
@@ -294,24 +308,40 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         guard panel.runModal() == .OK else { return }
         let chosen: ImportMode = mode.indexOfSelectedItem == 0 ? .copy : .link
         let anchor = textView.selectedRange().location
-        Task { @MainActor in
+        let targetNoteID = noteID
+        let services = self.services
+        Task { @MainActor [weak self] in
             let attachments = await services.importFiles(panel.urls, mode: chosen)
             let blocks = attachments.map { ContentBlock(kind: $0.category.blockKind, attachmentID: $0.id) }
-            textView.insertBlocks(blocks, at: min(anchor, textView.textStorage?.length ?? 0), actionName: "Add Files")
+            guard !blocks.isEmpty else { return }
+            if let self, !self.isUnmounted, self.textView.window != nil {
+                self.textView.insertBlocks(blocks, at: min(anchor, self.textView.textStorage?.length ?? 0), actionName: "Add Files")
+            } else {
+                Self.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
+            }
         }
     }
 
     public func insertTable() {
+        guard item?.trashedAt == nil else { return }
         textView.insertBlocks([ContentBlock(kind: .table, table: [["", "", ""], ["", "", ""], ["", "", ""]]), ContentBlock(kind: .paragraph)], actionName: "Insert Table")
     }
-    public func insertCode() { textView.insertBlocks([ContentBlock(kind: .code), ContentBlock(kind: .paragraph)], actionName: "Insert Code Block") }
-    public func insertDivider() { textView.insertBlocks([ContentBlock(kind: .divider), ContentBlock(kind: .paragraph)], actionName: "Insert Divider") }
+    public func insertCode() {
+        guard item?.trashedAt == nil else { return }
+        textView.insertBlocks([ContentBlock(kind: .code), ContentBlock(kind: .paragraph)], actionName: "Insert Code Block")
+    }
+    public func insertDivider() {
+        guard item?.trashedAt == nil else { return }
+        textView.insertBlocks([ContentBlock(kind: .divider), ContentBlock(kind: .paragraph)], actionName: "Insert Divider")
+    }
     public func insertLinkCard(_ url: String) {
+        guard item?.trashedAt == nil else { return }
         guard let safe = Validation.safeLink(url) else { services.notice("That doesn't look like a web address."); return }
         textView.insertBlocks([ContentBlock(kind: .link, url: safe), ContentBlock(kind: .paragraph)], actionName: "Insert Link Card")
     }
 
     public func setTags(_ tags: [String]) {
+        guard item?.trashedAt == nil else { return }
         do { try services.store.setTags(tags, for: noteID); item = services.store.item(noteID) } catch { services.report(error) }
         textView.relayoutHeader()
     }
@@ -343,33 +373,70 @@ final class VoiceRecorder: NSObject, ObservableObject {
     @Published var isRecording = false
     @Published var elapsed: TimeInterval = 0
     @Published var denied = false
-    private var recorder: AVAudioRecorder?
-    private var timer: Timer?
-    private var url: URL?
+    @Published var errorMessage: String?
+
+    private final class Resources {
+        var recorder: AVAudioRecorder?
+        var timer: Timer?
+        var url: URL?
+        deinit {
+            timer?.invalidate()
+            recorder?.stop()
+            if let url { try? FileManager.default.removeItem(at: url) }
+        }
+    }
+    private let resources = Resources()
+
+    func refreshPermission() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        denied = (status == .denied || status == .restricted)
+        if !denied { errorMessage = nil }
+    }
 
     func start() {
+        errorMessage = nil
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: begin()
+        case .authorized:
+            denied = false
+            begin()
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in Task { @MainActor in if granted { self.begin() } else { self.denied = true } } }
-        default: denied = true
+            AVCaptureDevice.requestAccess(for: .audio) { granted in
+                Task { @MainActor in
+                    if granted { self.denied = false; self.begin() } else { self.denied = true }
+                }
+            }
+        default:
+            denied = true
         }
     }
 
     private func begin() {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Voice Memo \(Self.stamp()).m4a")
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue]
-        guard let r = try? AVAudioRecorder(url: url, settings: settings), r.record() else { denied = true; return }
-        recorder = r; self.url = url; isRecording = true; elapsed = 0
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in Task { @MainActor in self?.elapsed = self?.recorder?.currentTime ?? 0 } }
+        do {
+            let r = try AVAudioRecorder(url: url, settings: settings)
+            guard r.record() else {
+                try? FileManager.default.removeItem(at: url)
+                errorMessage = "Could not start recording. Check that a microphone is connected and try again."
+                return
+            }
+            resources.recorder = r; resources.url = url; isRecording = true; elapsed = 0
+            resources.timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.elapsed = self?.resources.recorder?.currentTime ?? 0 }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            errorMessage = "Could not start recording: \(error.localizedDescription)"
+        }
     }
 
     /// Stops and returns the recorded file, or nil when nothing usable was recorded.
     func stop() -> URL? {
-        timer?.invalidate(); timer = nil
-        recorder?.stop(); recorder = nil
+        resources.timer?.invalidate(); resources.timer = nil
+        resources.recorder?.stop(); resources.recorder = nil
         isRecording = false
-        defer { url = nil }
+        let url = resources.url
+        resources.url = nil
         guard let url, elapsed > 0.3 else { if let url { try? FileManager.default.removeItem(at: url) }; return nil }
         return url
     }

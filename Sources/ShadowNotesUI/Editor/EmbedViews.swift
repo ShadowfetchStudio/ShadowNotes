@@ -42,7 +42,6 @@ final class EmbedModel: ObservableObject {
 
 struct EmbedContainerView: View {
     @ObservedObject var model: EmbedModel
-    @ObservedObject var services: AppServices
 
     var body: some View {
         Group {
@@ -61,7 +60,6 @@ struct EmbedContainerView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .id(services.attachmentGeneration)
         .contextMenu { EmbedMenuItems(model: model) }
     }
 }
@@ -69,29 +67,31 @@ struct EmbedContainerView: View {
 /// Menu shared by the "more" button and the context menu of every embedded block.
 struct EmbedMenuItems: View {
     @ObservedObject var model: EmbedModel
+    private var canEdit: Bool { model.textView?.isEditable ?? true }
+
     var body: some View {
         if let a = model.attachment {
-            if model.block.kind == .image || model.block.kind == .video {
+            if canEdit, model.block.kind == .image || model.block.kind == .video {
                 Menu("Size") {
                     ForEach([("Small", 0.4), ("Medium", 0.6), ("Large", 0.8), ("Full Width", 1.0)], id: \.0) { label, value in
                         Button(label) { model.update("Resize") { $0.widthFraction = value } }
                     }
                 }
             }
-            Button("Preview") { model.services.previewAttachmentID = a.id }
+            Button("Preview") { model.services.openPreview(a.id, from: model.textView?.window) }
             if a.category != .other { Button("Open in Default App") { model.services.openExternally(a) } }
             Button("Show in Finder") { model.services.reveal(a) }
             Button("Export a Copy…") { model.services.export(a) }
             if a.storage == .linked {
                 Divider()
                 Button("Relink…") { model.services.relink(a) }
-                Button("Copy into Notebook") {
-                    do { try model.services.store.convertLinkedToCopied(a.id) } catch { model.services.report(error) }
-                }
+                Button("Copy into Notebook") { model.services.convertLinkedToCopied(a) }
             }
-            Divider()
+            if canEdit { Divider() }
         }
-        Button("Remove from Note", role: .destructive) { model.remove() }
+        if canEdit {
+            Button("Remove from Note", role: .destructive) { model.remove() }
+        }
     }
 }
 
@@ -120,7 +120,7 @@ struct CaptionRow: View {
             if model.attachment?.storage == .linked { StatusPill(symbol: "link", text: "Linked") }
             if model.block.kind == .image {
                 Button { alt = model.block.altText; showAlt = true } label: { Text("Alt").font(.system(size: 10.5, weight: .semibold)) }
-                    .buttonStyle(.borderless).help("Describe this image for VoiceOver")
+                    .buttonStyle(.borderless).help("Describe this image for VoiceOver").accessibilityLabel("Image description")
                     .popover(isPresented: $showAlt) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Description for VoiceOver").font(.headline)
@@ -167,6 +167,7 @@ struct ImageEmbed: View {
     @ObservedObject var model: EmbedModel
     @State private var image: NSImage?
     @State private var missing = false
+    @State private var fileRev = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -177,7 +178,7 @@ struct ImageEmbed: View {
                         Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                             .frame(width: geo.size.width * model.block.widthFraction, height: geo.size.height, alignment: .topLeading)
-                            .onTapGesture(count: 2) { if let id = model.block.attachmentID { model.services.previewAttachmentID = id } }
+                            .onTapGesture(count: 2) { if let id = model.block.attachmentID { model.services.openPreview(id, from: model.textView?.window) } }
                             .onTapGesture { model.select() }
                             .accessibilityLabel(model.block.altText.isEmpty ? (model.block.caption.isEmpty ? "Image" : model.block.caption) : model.block.altText)
                             .accessibilityAddTraits(.isImage)
@@ -191,11 +192,16 @@ struct ImageEmbed: View {
             }
             CaptionRow(model: model)
         }
-        .task(id: model.block.attachmentID) { await load() }
+        .onReceive(model.services.$attachmentRevisions) { revs in
+            guard let id = model.block.attachmentID else { return }
+            let next = revs[id] ?? 0
+            if next != fileRev { fileRev = next }
+        }
+        .task(id: "\(model.block.attachmentID?.uuidString ?? "")-\(fileRev)") { await load() }
     }
 
     private func load() async {
-        guard let a = model.attachment, model.services.store.resolve(a).url != nil else { missing = true; return }
+        guard let a = model.attachment, model.services.store.resolve(a).url != nil else { missing = true; image = nil; return }
         missing = false
         if let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1600) { image = thumb } else { missing = true }
     }
@@ -209,6 +215,7 @@ struct PlayerEmbed: View {
     @State private var player: AVPlayer?
     @State private var poster: NSImage?
     @State private var state: LoadState = .idle
+    @State private var fileRev = 0
     enum LoadState { case idle, unplayable, missing }
 
     var body: some View {
@@ -261,7 +268,15 @@ struct PlayerEmbed: View {
             }
             CaptionRow(model: model)
         }
-        .task(id: model.block.attachmentID) { await prepare() }
+        .onReceive(model.services.$attachmentRevisions) { revs in
+            guard let id = model.block.attachmentID else { return }
+            let next = revs[id] ?? 0
+            if next != fileRev {
+                player?.pause(); player = nil
+                fileRev = next
+            }
+        }
+        .task(id: "\(model.block.attachmentID?.uuidString ?? "")-\(fileRev)") { await prepare() }
         .onDisappear { player?.pause() }
     }
 
@@ -302,6 +317,7 @@ struct PlayerViewRepresentable: NSViewRepresentable {
 struct PDFEmbed: View {
     @ObservedObject var model: EmbedModel
     @StateObject private var controller = PDFController()
+    @State private var fileRev = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -327,7 +343,12 @@ struct PDFEmbed: View {
         .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
         .clipShape(RoundedRectangle(cornerRadius: Theme.cornerRadius))
         .padding(.bottom, 6)
-        .task(id: model.block.attachmentID) {
+        .onReceive(model.services.$attachmentRevisions) { revs in
+            guard let id = model.block.attachmentID else { return }
+            let next = revs[id] ?? 0
+            if next != fileRev { fileRev = next }
+        }
+        .task(id: "\(model.block.attachmentID?.uuidString ?? "")-\(fileRev)") {
             guard let a = model.attachment, let url = model.services.store.resolve(a).url else { controller.failed = true; return }
             controller.load(url)
         }
@@ -343,12 +364,15 @@ final class PDFController: ObservableObject {
     private var observer: NSObjectProtocol?
 
     func load(_ url: URL) {
-        guard let doc = PDFDocument(url: url) else { failed = true; return }
+        if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+        guard let doc = PDFDocument(url: url) else { failed = true; pageCount = 0; return }
+        failed = false
         view.document = doc
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.backgroundColor = Theme.NS.codeBackground
         pageCount = doc.pageCount
+        page = 1
         observer = NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: view, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let current = self.view.currentPage, let doc = self.view.document else { return }
@@ -371,27 +395,37 @@ struct PDFViewRepresentable: NSViewRepresentable {
 
 struct FileEmbed: View {
     @ObservedObject var model: EmbedModel
+    @State private var fileRev = 0
+
     var body: some View {
-        if let a = model.attachment, model.services.store.resolve(a).url != nil {
-            HStack(spacing: 12) {
-                Image(nsImage: NSWorkspace.shared.icon(for: .init(a.contentType) ?? .data)).resizable().frame(width: 36, height: 36).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(a.filename).font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
-                    Text("\(ByteFormat.string(a.byteSize)) · \(UTType(a.contentType)?.localizedDescription ?? "File")\(a.storage == .linked ? " · Linked" : "")")
-                        .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
+        let _ = fileRev
+        Group {
+            if let a = model.attachment, model.services.store.resolve(a).url != nil {
+                HStack(spacing: 12) {
+                    Image(nsImage: NSWorkspace.shared.icon(for: .init(a.contentType) ?? .data)).resizable().frame(width: 36, height: 36).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(a.filename).font(.system(size: 13.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                        Text("\(ByteFormat.string(a.byteSize)) · \(UTType(a.contentType)?.localizedDescription ?? "File")\(a.storage == .linked ? " · Linked" : "")")
+                            .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
+                    }
+                    Spacer()
+                    if a.category == .other { Button("Show in Finder") { model.services.reveal(a) } } else { Button("Open") { model.services.openExternally(a) } }
+                    EmbedMoreButton(model: model)
                 }
-                Spacer()
-                if a.category == .other { Button("Show in Finder") { model.services.reveal(a) } } else { Button("Open") { model.services.openExternally(a) } }
-                EmbedMoreButton(model: model)
+                .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+                .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
+                .padding(.bottom, 6)
+                .onTapGesture { model.select() }
+                .accessibilityElement(children: .contain).accessibilityLabel("File \(a.filename), \(ByteFormat.string(a.byteSize))")
+            } else {
+                MissingFileView(model: model).padding(.bottom, 6)
             }
-            .padding(.horizontal, 12).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(Theme.separator))
-            .padding(.bottom, 6)
-            .onTapGesture { model.select() }
-            .accessibilityElement(children: .contain).accessibilityLabel("File \(a.filename), \(ByteFormat.string(a.byteSize))")
-        } else {
-            MissingFileView(model: model).padding(.bottom, 6)
+        }
+        .onReceive(model.services.$attachmentRevisions) { revs in
+            guard let id = model.block.attachmentID else { return }
+            let next = revs[id] ?? 0
+            if next != fileRev { fileRev = next }
         }
     }
 }
@@ -483,14 +517,16 @@ struct TableEmbed: View {
     var body: some View {
         let table = model.block.table.isEmpty ? [[""]] : model.block.table
         let columns = table.map(\.count).max() ?? 1
+        let editable = model.textView?.isEditable ?? true
         VStack(alignment: .leading, spacing: 6) {
             Grid(horizontalSpacing: 0, verticalSpacing: 0) {
                 ForEach(table.indices, id: \.self) { r in
                     GridRow {
                         ForEach(0..<columns, id: \.self) { c in
-                            TableCell(text: c < table[r].count ? table[r][c] : "", isHeader: r == 0, label: "Row \(r + 1), column \(c + 1)") { new in
+                            TableCell(text: c < table[r].count ? table[r][c] : "", isHeader: r == 0, editable: editable, label: "Row \(r + 1), column \(c + 1)") { new in
                                 model.update("Edit Table") { block in
                                     var t = block.table.isEmpty ? [[""]] : block.table
+                                    guard r < t.count else { return }
                                     while t[r].count <= c { t[r].append("") }
                                     t[r][c] = new
                                     block.table = t
@@ -501,18 +537,20 @@ struct TableEmbed: View {
                 }
             }
             .overlay(Rectangle().strokeBorder(Theme.separator))
-            HStack(spacing: 12) {
-                Button { model.update("Add Row") { $0.table.append(Array(repeating: "", count: columns)) } } label: { Label("Row", systemImage: "plus") }
-                Button { model.update("Add Column") { b in b.table = (b.table.isEmpty ? [[""]] : b.table).map { $0 + [""] } } } label: { Label("Column", systemImage: "plus") }
-                Menu {
-                    Button("Remove Last Row") { model.update("Remove Row") { if $0.table.count > 1 { $0.table.removeLast() } } }.disabled(table.count <= 1)
-                    Button("Remove Last Column") { model.update("Remove Column") { b in if columns > 1 { b.table = b.table.map { Array($0.dropLast()) } } } }.disabled(columns <= 1)
-                    Divider()
-                    Button("Remove Table", role: .destructive) { model.remove() }
-                } label: { Label("Table options", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Table options")
-                Spacer()
+            if editable {
+                HStack(spacing: 12) {
+                    Button { model.update("Add Row") { $0.table.append(Array(repeating: "", count: columns)) } } label: { Label("Row", systemImage: "plus") }
+                    Button { model.update("Add Column") { b in b.table = (b.table.isEmpty ? [[""]] : b.table).map { $0 + [""] } } } label: { Label("Column", systemImage: "plus") }
+                    Menu {
+                        Button("Remove Last Row") { model.update("Remove Row") { if $0.table.count > 1 { $0.table.removeLast() } } }.disabled(table.count <= 1)
+                        Button("Remove Last Column") { model.update("Remove Column") { b in if columns > 1 { b.table = b.table.map { Array($0.dropLast()) } } } }.disabled(columns <= 1)
+                        Divider()
+                        Button("Remove Table", role: .destructive) { model.remove() }
+                    } label: { Label("Table options", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("Table options")
+                    Spacer()
+                }
+                .buttonStyle(.borderless).font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).frame(height: 22)
             }
-            .buttonStyle(.borderless).font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).frame(height: 22)
         }
         .padding(.bottom, 6)
     }
@@ -521,6 +559,7 @@ struct TableEmbed: View {
 struct TableCell: View {
     let text: String
     let isHeader: Bool
+    let editable: Bool
     let label: String
     let commit: (String) -> Void
     @State private var value = ""
@@ -532,12 +571,20 @@ struct TableCell: View {
             .padding(.horizontal, 8).frame(height: 30)
             .background(isHeader ? Theme.codeBackground : Theme.card)
             .overlay(Rectangle().strokeBorder(Theme.separator, lineWidth: 0.5))
+            .disabled(!editable)
             .focused($focused)
             .onAppear { value = text }
             .onChange(of: text) { _, new in if new != value { value = new } }
-            .onChange(of: focused) { _, isFocused in if !isFocused, value != text { commit(value) } }
-            .onSubmit { if value != text { commit(value) } }
+            .onChange(of: focused) { _, isFocused in if !isFocused { flush() } }
+            .onSubmit { flush() }
+            .onReceive(NotificationCenter.default.publisher(for: .flushEditors)) { _ in flush() }
+            .onDisappear { flush() }
             .accessibilityLabel(label)
+    }
+
+    private func flush() {
+        guard editable, value != text else { return }
+        commit(value)
     }
 }
 
@@ -549,13 +596,19 @@ struct CodeEmbed: View {
     @State private var language = ""
     @State private var copied = false
     @State private var pending: DispatchWorkItem?
+    @FocusState private var languageFocused: Bool
+
+    private var editable: Bool { model.textView?.isEditable ?? true }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 TextField("Language", text: $language)
                     .textFieldStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.secondaryInk).frame(width: 120)
-                    .onSubmit { model.update("Edit Language") { $0.language = language } }
+                    .disabled(!editable)
+                    .focused($languageFocused)
+                    .onSubmit { flushLanguage() }
+                    .onChange(of: languageFocused) { _, isFocused in if !isFocused { flushLanguage() } }
                     .accessibilityLabel("Code language")
                 Spacer()
                 Button {
@@ -568,23 +621,60 @@ struct CodeEmbed: View {
             }
             .padding(.horizontal, 10).frame(height: 30)
             TextEditor(text: $code)
-                .font(.system(size: 13, design: .monospaced)).scrollContentBackground(.hidden).scrollDisabled(true)
+                .font(.system(size: 13, design: .monospaced)).scrollContentBackground(.hidden)
                 .autocorrectionDisabled()
+                .disabled(!editable)
                 .padding(.horizontal, 6).padding(.bottom, 6)
                 .accessibilityLabel("Code")
                 .onChange(of: code) { _, new in
-                    guard new != model.block.code else { return }
+                    updateHeight(for: new)
+                    guard editable, new != model.block.code else { return }
                     pending?.cancel()
-                    let work = DispatchWorkItem { model.update("Edit Code") { $0.code = new } }
+                    let work = DispatchWorkItem {
+                        pending = nil
+                        if new != model.block.code {
+                            model.update("Edit Code") { $0.code = new }
+                        }
+                    }
                     pending = work
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
                 }
         }
         .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.codeBackground))
         .padding(.bottom, 6)
-        .onAppear { code = model.block.code; language = model.block.language }
-        .onChange(of: model.block.code) { _, new in if new != code { code = new } }
+        .onAppear {
+            code = model.block.code
+            language = model.block.language
+            updateHeight(for: code)
+        }
+        .onChange(of: model.block.code) { _, new in
+            pending?.cancel()
+            pending = nil
+            if new != code { code = new }
+            updateHeight(for: new)
+        }
         .onChange(of: model.block.language) { _, new in if new != language { language = new } }
-        .onDisappear { pending?.perform(); pending = nil }
+        .onReceive(NotificationCenter.default.publisher(for: .flushEditors)) { _ in flushAll() }
+        .onDisappear { flushAll() }
+    }
+
+    private func updateHeight(for text: String) {
+        let lines = max(text.components(separatedBy: "\n").count, 1)
+        let target = min(600, max(77, CGFloat(lines) * 19 + 58))
+        model.textView?.setEmbedHeight(target, for: model.block.id)
+    }
+
+    private func flushLanguage() {
+        guard editable, language != model.block.language else { return }
+        model.update("Edit Language") { $0.language = language }
+    }
+
+    private func flushAll() {
+        pending?.cancel()
+        pending = nil
+        flushLanguage()
+        if editable, code != model.block.code {
+            model.update("Edit Code") { $0.code = code }
+        }
     }
 }

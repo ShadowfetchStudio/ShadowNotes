@@ -21,16 +21,18 @@ public struct SettingsView: View {
             PrivacySettings().tabItem { Label("Privacy", systemImage: "hand.raised") }.tag(Tab.privacy.rawValue)
         }
         .frame(width: 660, height: 540)
+        .overlay(alignment: .top) { BannerView().padding(.top, 8) }
     }
 
     /// Opens Settings on a given tab the next time it appears.
     public static func select(_ tab: Tab) { UserDefaults.standard.set(tab.rawValue, forKey: "settingsTab") }
 
-    /// Applies the saved light/dark choice. Call once at launch.
+    /// Applies the saved light/dark choice while preserving macOS Increase Contrast.
     @MainActor public static func applyAppearance() {
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         switch Preferences.appearance {
-        case "light": NSApp.appearance = NSAppearance(named: .aqua)
-        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        case "light": NSApp.appearance = NSAppearance(named: highContrast ? .accessibilityHighContrastAqua : .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
         default: NSApp.appearance = nil
         }
     }
@@ -187,7 +189,7 @@ private struct PrivacySettings: View {
                 fact("icloud.slash", "No cloud", "Your notes are not synced or uploaded anywhere by ShadowNotes.")
             }
             SettingsGroup(title: "When ShadowNotes uses the network") {
-                fact("link", "Link cards, only when you ask", "Pasting a web address fetches nothing. A link card looks up the page title only when you click Fetch on that card.")
+                fact("link", "Link cards, only when you ask", "Pasting a web address fetches nothing. A link card looks up the page title only when you click Get Title on that card.")
                 fact("sparkles", "Agents you connect", "An agent can read only the notebooks you share with it. What that agent then does with the text — including sending it to its own service — is up to that agent, not ShadowNotes.")
                 Text("Nothing else in ShadowNotes makes network requests.").settingsCaption()
             }

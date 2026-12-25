@@ -490,7 +490,7 @@ struct AgentDetailView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if let newToken {
-                            SettingsGroup(title: "New token") { TokenSetupView(client: client, token: newToken) }
+                            SettingsGroup(title: "New token") { TokenSetupView(client: client, token: newToken).id(newToken) }
                         }
                         connection(client)
                         if !client.isRevoked {
@@ -573,7 +573,7 @@ struct AgentDetailView: View {
                         Text(testResult(client, checkedAt)).font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
                     }
                 }
-                Text("ShadowNotes can’t start your agent for you. To test, ask the agent to check its ShadowNotes status (or run the helper’s “status” command), then click Test Connection: the times above change only when a real request arrives.")
+                Text("Ask the agent to check ShadowNotes status and then list shared notebooks. Connected requires both a successful handshake and a successful list or search. Click Test Connection to check the latest activity.")
                     .settingsCaption()
                 if !services.agentsEnabled {
                     Label("Connected Agents is switched off, so this agent can’t connect.", systemImage: "pause.circle")
@@ -625,7 +625,12 @@ struct AgentDetailView: View {
             }
             Spacer()
             if !client.isRevoked, hasEdits(client) { Button("Save Changes") { save() } }
-            Button("Done") { if let c = self.client, !c.isRevoked, hasEdits(c) { save() }; dismiss() }.keyboardShortcut(.defaultAction)
+            Button("Done") {
+                if let c = self.client, !c.isRevoked, hasEdits(c) {
+                    guard save() else { return }
+                }
+                dismiss()
+            }.keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 22).padding(.vertical, 14)
     }
@@ -642,13 +647,14 @@ struct AgentDetailView: View {
         }
     }
 
-    private func save() {
-        guard var c = services.store.agentClient(clientID) else { return }
+    @discardableResult
+    private func save() -> Bool {
+        guard var c = services.store.agentClient(clientID) else { return false }
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty { c.name = trimmed }
         c.permission = permission; c.allowsBinary = allowsBinary; c.includesInbox = includesInbox; c.notebookIDs = Array(notebookIDs)
-        do { try services.store.updateAgentClient(c); error = nil; load(resetFields: true) }
-        catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+        do { try services.store.updateAgentClient(c); error = nil; load(resetFields: true); return true }
+        catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription; return false }
     }
 
     private func togglePause() {

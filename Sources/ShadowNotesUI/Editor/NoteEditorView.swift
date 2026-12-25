@@ -53,9 +53,9 @@ private struct NoteEditorContent: View {
             }
         }
         .background(Theme.paper)
-        .onDisappear { model.flush() }
+        .onDisappear { model.flush(); model.isUnmounted = true }
         .onChange(of: model.item?.trashedAt) { _, trashed in model.textView.isEditable = trashed == nil }
-        .onAppear { model.textView.isEditable = model.item?.trashedAt == nil }
+        .onAppear { model.isUnmounted = false; model.textView.isEditable = model.item?.trashedAt == nil }
         .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
             guard let command = note.userInfo?["command"] as? String, model.textView.window?.isKeyWindow == true else { return }
             model.run(command)
@@ -77,15 +77,19 @@ public enum EditorCommand: String {
 
 extension NoteEditorModel {
     func run(_ raw: String) {
-        if raw.hasPrefix("kind:"), let kind = BlockKind(rawValue: String(raw.dropFirst(5))) { textView.setKind(kind); focusBody(); return }
-        if raw == "indent" { textView.changeIndent(by: 1); return }
-        if raw == "outdent" { textView.changeIndent(by: -1); return }
+        let canEdit = item?.trashedAt == nil
+        if raw.hasPrefix("kind:"), let kind = BlockKind(rawValue: String(raw.dropFirst(5))) {
+            guard canEdit else { return }
+            textView.setKind(kind); focusBody(); return
+        }
+        if raw == "indent" { guard canEdit else { return }; textView.changeIndent(by: 1); return }
+        if raw == "outdent" { guard canEdit else { return }; textView.changeIndent(by: -1); return }
         guard let command = EditorCommand(rawValue: raw) else { return }
         switch command {
-        case .attach: attachFiles()
-        case .table: insertTable()
-        case .code: insertCode()
-        case .divider: insertDivider()
+        case .attach: guard canEdit else { return }; attachFiles()
+        case .table: guard canEdit else { return }; insertTable()
+        case .code: guard canEdit else { return }; insertCode()
+        case .divider: guard canEdit else { return }; insertDivider()
         case .exportPDF: NoteExporter.exportPDF(self)
         case .exportMarkdown: NoteExporter.exportText(self, format: .markdown)
         case .exportText: NoteExporter.exportText(self, format: .plainText)
@@ -94,7 +98,7 @@ extension NoteEditorModel {
             focusBody()
             let item = NSMenuItem(); item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
             textView.performFindPanelAction(item)
-        case .focusTitle: focusTitle()
+        case .focusTitle: guard canEdit else { return }; focusTitle()
         case .link: break
         }
     }
@@ -207,32 +211,37 @@ struct NoteHeaderView: View {
 
     private var tags: some View {
         let current = model.item?.tags ?? []
+        let canEdit = model.item?.trashedAt == nil
         return FlowRow(spacing: 6) {
             ForEach(current, id: \.self) { tag in
                 HStack(spacing: 3) {
                     Text("#\(tag)")
-                    Button { model.setTags(current.filter { $0 != tag }) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
-                        .buttonStyle(.plain).accessibilityLabel("Remove tag \(tag)")
+                    if canEdit {
+                        Button { model.setTags(current.filter { $0 != tag }) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                            .buttonStyle(.plain).accessibilityLabel("Remove tag \(tag)")
+                    }
                 }
                 .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent)
                 .padding(.horizontal, 8).padding(.vertical, 3)
                 .background(Capsule().fill(Theme.selection))
             }
-            if addingTag {
-                TextField("tag", text: $newTag)
-                    .textFieldStyle(.plain).font(.system(size: 11.5)).frame(width: 90)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Capsule().stroke(Theme.separator))
-                    .focused($tagFocused)
-                    .onSubmit { commitTag() }
-                    .onExitCommand { addingTag = false; newTag = "" }
-                    .onChange(of: tagFocused) { _, focused in if !focused { commitTag() } }
-            } else {
-                Button { addingTag = true; DispatchQueue.main.async { tagFocused = true } } label: {
-                    Label("Add tag", systemImage: "plus").font(.system(size: 11.5))
+            if canEdit {
+                if addingTag {
+                    TextField("tag", text: $newTag)
+                        .textFieldStyle(.plain).font(.system(size: 11.5)).frame(width: 90)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(Capsule().stroke(Theme.separator))
+                        .focused($tagFocused)
+                        .onSubmit { commitTag() }
+                        .onExitCommand { addingTag = false; newTag = "" }
+                        .onChange(of: tagFocused) { _, focused in if !focused { commitTag() } }
+                } else {
+                    Button { addingTag = true; DispatchQueue.main.async { tagFocused = true } } label: {
+                        Label("Add tag", systemImage: "plus").font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.tertiaryInk)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
                 }
-                .buttonStyle(.plain).foregroundStyle(Theme.tertiaryInk)
-                .padding(.horizontal, 6).padding(.vertical, 3)
             }
         }
     }
@@ -302,7 +311,9 @@ private struct FormatBar: View {
             } label: {
                 Text(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text").font(.system(size: 12.5)).frame(width: 96, alignment: .leading)
             }
-            .menuStyle(.borderlessButton).fixedSize().help("Paragraph style").accessibilityLabel("Paragraph style")
+            .menuStyle(.borderlessButton).fixedSize().help("Paragraph style")
+            .accessibilityLabel("Paragraph style")
+            .accessibilityValue(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text")
 
             sep
             ViewThatFits(in: .horizontal) {
@@ -330,12 +341,26 @@ private struct FormatBar: View {
             .popover(isPresented: $showLink, arrowEdge: .bottom) { linkPopover }
 
             sep
-            BarButton(symbol: "paperclip", help: "Add files, images, audio, video or PDFs") { model.attachFiles() }
-            BarButton(symbol: "tablecells", help: "Insert table") { model.insertTable() }
-            BarButton(symbol: "curlybraces", help: "Insert code block") { model.insertCode() }
-            BarButton(symbol: "minus", help: "Insert divider") { model.insertDivider() }
-            BarButton(symbol: recorder.isRecording ? "record.circle.fill" : "mic", help: "Record a voice memo", tint: recorder.isRecording ? Theme.danger : nil) { showRecorder = true }
-                .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 2) {
+                    BarButton(symbol: "paperclip", help: "Add files, images, audio, video or PDFs") { model.attachFiles() }
+                    BarButton(symbol: "tablecells", help: "Insert table") { model.insertTable() }
+                    BarButton(symbol: "curlybraces", help: "Insert code block") { model.insertCode() }
+                    BarButton(symbol: "minus", help: "Insert divider") { model.insertDivider() }
+                }.fixedSize()
+                Menu {
+                    Button("Add Files…") { model.attachFiles() }
+                    Button("Insert Table") { model.insertTable() }
+                    Button("Insert Code Block") { model.insertCode() }
+                    Button("Insert Divider") { model.insertDivider() }
+                } label: { Image(systemName: "plus.circle") }
+                .menuStyle(.borderlessButton).fixedSize().help("Insert").accessibilityLabel("Insert")
+            }
+            BarButton(symbol: recorder.isRecording ? "record.circle.fill" : "mic", help: "Record a voice memo", tint: recorder.isRecording ? Theme.danger : nil) {
+                recorder.refreshPermission()
+                showRecorder = true
+            }
+            .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
 
             Spacer(minLength: 8)
             SaveStatusView(state: model.saveState).lineLimit(1).fixedSize()
@@ -359,7 +384,7 @@ private struct FormatBar: View {
         .background(Theme.paper)
         .disabled(model.item?.trashedAt != nil)
         .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
-            guard note.userInfo?["command"] as? String == EditorCommand.link.rawValue, tv.window?.isKeyWindow == true else { return }
+            guard model.item?.trashedAt == nil, note.userInfo?["command"] as? String == EditorCommand.link.rawValue, tv.window?.isKeyWindow == true else { return }
             linkText = tv.currentLink() ?? ""; showLink = true
         }
     }
@@ -426,21 +451,32 @@ private struct FormatBar: View {
                 Text("Voice Memo").font(.headline)
                 Text("The recording is saved inside this note. The microphone is only used while you record.")
                     .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).multilineTextAlignment(.center)
+                if let errorMessage = recorder.errorMessage {
+                    Text(errorMessage).font(.system(size: 11.5)).foregroundStyle(Theme.danger).multilineTextAlignment(.center)
+                }
                 Button { recorder.start() } label: { Label("Start Recording", systemImage: "record.circle") }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(16).frame(width: 280)
+        .onAppear { recorder.refreshPermission() }
     }
 
     private func finishRecording() {
         showRecorder = false
         guard let url = recorder.stop() else { services.notice("Nothing was recorded."); return }
         let anchor = tv.selectedRange().location
-        Task { @MainActor in
+        let targetNoteID = model.noteID
+        let services = self.services
+        Task { @MainActor [weak model] in
             let attachments = await services.importFiles([url], mode: .copy)
             try? FileManager.default.removeItem(at: url)
             let blocks = attachments.map { ContentBlock(kind: .audio, attachmentID: $0.id) }
-            tv.insertBlocks(blocks, at: min(anchor, tv.textStorage?.length ?? 0), actionName: "Add Voice Memo")
+            guard !blocks.isEmpty else { return }
+            if let model, !model.isUnmounted, model.textView.window != nil {
+                model.textView.insertBlocks(blocks, at: min(anchor, model.textView.textStorage?.length ?? 0), actionName: "Add Voice Memo")
+            } else {
+                NoteEditorModel.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
+            }
         }
     }
 }

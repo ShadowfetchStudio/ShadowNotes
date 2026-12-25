@@ -273,7 +273,10 @@ final class SearchTests: StoreTestCase {
         _ = try store.createNote(in: nil, title: "inbox pelican")
         let client = AgentClient(name: "c", preset: .test, notebookIDs: [shared.id])
         let scope = store.accessScope(for: client)
-        XCTAssertEqual(Set(store.search(SearchQuery(text: "pelican"), access: scope).map(\.item.id)), [s.id, c.id])
+        XCTAssertEqual(Set(store.search(SearchQuery(text: "pelican"), access: scope).map(\.item.id)), [s.id])
+        var both = client
+        both.notebookIDs.append(child.id)
+        XCTAssertEqual(Set(store.search(SearchQuery(text: "pelican"), access: store.accessScope(for: both)).map(\.item.id)), [s.id, c.id])
         XCTAssertTrue(store.search(SearchQuery(text: "pelican", notebookID: secret.id), access: scope).isEmpty)
         XCTAssertTrue(store.search(SearchQuery(text: "pelican"), access: AccessScope()).isEmpty, "an empty grant sees nothing")
     }

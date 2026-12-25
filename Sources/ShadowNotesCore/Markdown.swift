@@ -115,7 +115,10 @@ public enum Markdown {
                 }
                 t = lead + t + trail
             }
-            if let link = r.link { t = "[" + t + "](" + link + ")" }
+            if let link = r.link {
+                let escapedLink = link.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")
+                t = "[" + t + "](" + escapedLink + ")"
+            }
             out += t
         }
         return out
@@ -185,10 +188,23 @@ public enum Markdown {
             if trimmed.hasPrefix("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
                 flushParagraph()
                 var rows = [tableCells(trimmed)]
+                var width = max(1, rows[0].count)
                 i += 2
-                while i < lines.count, lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("|") { rows.append(tableCells(lines[i])); i += 1 }
-                let width = rows.map(\.count).max() ?? 1
-                blocks.append(ContentBlock(kind: .table, table: rows.map { $0 + Array(repeating: "", count: width - $0.count) }))
+                while i < lines.count, lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("|") {
+                    let row = tableCells(lines[i])
+                    let nextWidth = max(width, row.count)
+                    let (padded, overflow) = (rows.count + 1).multipliedReportingOverflow(by: nextWidth)
+                    if overflow || padded > Limits.maxTableCells { break }
+                    rows.append(row)
+                    width = nextWidth
+                    i += 1
+                }
+                let (totalPadded, overflow) = rows.count.multipliedReportingOverflow(by: width)
+                if !overflow, totalPadded <= Limits.maxTableCells {
+                    blocks.append(ContentBlock(kind: .table, table: rows.map { $0 + Array(repeating: "", count: width - $0.count) }))
+                } else {
+                    blocks.append(ContentBlock(kind: .table, table: [[""]]))
+                }
                 continue
             }
             if let item = listItem(trimmed) {
@@ -246,12 +262,52 @@ public enum Markdown {
     }
 
     /// Inline parser: **bold**, *italic* / _italic_, ~~strike~~, ==highlight==, `code`, <u>underline</u>, [text](url).
+    /// Linear-time over unclosed delimiters and bounded in link nesting depth so untrusted input cannot stall or stack-overflow.
     public static func parseInline(_ source: String) -> [InlineRun] {
+        parseInline(source, allowLinks: true)
+    }
+
+    private static let tokenBoldStar: [Character] = ["*", "*"]
+    private static let tokenBoldUnder: [Character] = ["_", "_"]
+    private static let tokenStrike: [Character] = ["~", "~"]
+    private static let tokenHighlight: [Character] = ["=", "="]
+    private static let tokenUnderlineOpen: [Character] = ["<", "u", ">"]
+    private static let tokenUnderlineClose: [Character] = ["<", "/", "u", ">"]
+
+    private static func parseInline(_ source: String, allowLinks: Bool) -> [InlineRun] {
         var runs: [InlineRun] = []
         var style = InlineRun("")
         var buffer = ""
         let chars = Array(source)
+        let n = chars.count
         var i = 0
+
+        func has(_ token: [Character], at index: Int) -> Bool {
+            guard index + token.count <= n else { return false }
+            for k in 0..<token.count where chars[index + k] != token[k] { return false }
+            return true
+        }
+
+        // Precompute the last index of each delimiter in a single O(N) pass so unclosed delimiters never cause O(N^2) rescans.
+        var lastDoubleStar = -1, lastDoubleUnder = -1, lastStrike = -1, lastHighlight = -1
+        var lastStar = -1, lastUnder = -1, lastBacktick = -1, lastCloseU = -1, lastCloseParen = -1
+        var scan = 0
+        while scan < n {
+            let c = chars[scan]
+            if c == "\\", scan + 1 < n { scan += 2; continue }
+            if c == "`" { lastBacktick = scan }
+            else if c == ")" { lastCloseParen = scan }
+            else if c == "*" {
+                lastStar = scan
+                if scan + 1 < n && chars[scan + 1] == "*" { lastDoubleStar = scan }
+            } else if c == "_" {
+                lastUnder = scan
+                if scan + 1 < n && chars[scan + 1] == "_" { lastDoubleUnder = scan }
+            } else if c == "~", scan + 1 < n && chars[scan + 1] == "~" { lastStrike = scan }
+            else if c == "=", scan + 1 < n && chars[scan + 1] == "=" { lastHighlight = scan }
+            else if c == "<", has(tokenUnderlineClose, at: scan) { lastCloseU = scan }
+            scan += 1
+        }
 
         func flush() {
             guard !buffer.isEmpty else { return }
@@ -259,22 +315,14 @@ public enum Markdown {
             if let last = runs.last, last.sameStyle(as: r) { runs[runs.count - 1].text += buffer } else { runs.append(r) }
             buffer = ""
         }
-        func has(_ token: String, at index: Int) -> Bool {
-            let t = Array(token)
-            guard index + t.count <= chars.count else { return false }
-            for k in 0..<t.count where chars[index + k] != t[k] { return false }
-            return true
-        }
-        func closes(_ token: String, after index: Int) -> Bool {
-            var k = index
-            while k < chars.count { if has(token, at: k) { return true }; k += 1 }
-            return false
-        }
 
-        while i < chars.count {
+        // Track the furthest position scanned when a `[` had no matching `]` to avoid O(N^2) on repeated `[` characters.
+        var unclosedBracketFailPos = -1
+
+        while i < n {
             let ch = chars[i]
-            if ch == "\\", i + 1 < chars.count { buffer.append(chars[i + 1]); i += 2; continue }
-            if ch == "`" {
+            if ch == "\\", i + 1 < n { buffer.append(chars[i + 1]); i += 2; continue }
+            if ch == "`", lastBacktick > i {
                 if let end = chars[(i + 1)...].firstIndex(of: "`") {
                     flush()
                     var r = style; r.code = true; r.text = String(chars[(i + 1)..<end])
@@ -282,20 +330,22 @@ public enum Markdown {
                     i = end + 1; continue
                 }
             }
-            if ch == "[" {
-                // [label](url)
+            if allowLinks, ch == "[", lastCloseParen > i, i > unclosedBracketFailPos {
+                // [label](url) — links cannot nest per CommonMark, preventing stack overflow on `[[[...](a)...](a)`.
                 var depth = 0, j = i, close = -1
-                while j < chars.count {
+                while j < n {
                     if chars[j] == "\\" { j += 2; continue }
-                    if chars[j] == "[" { depth += 1 } else if chars[j] == "]" { depth -= 1; if depth == 0 { close = j; break } }
+                    if chars[j] == "[" { depth += 1 }
+                    else if chars[j] == "]" { depth -= 1; if depth == 0 { close = j; break } }
                     j += 1
                 }
-                if close > 0, close + 1 < chars.count, chars[close + 1] == "(", let end = chars[(close + 2)...].firstIndex(of: ")") {
+                if close < 0 { unclosedBracketFailPos = n }
+                if close > 0, close + 1 < n, chars[close + 1] == "(", let end = chars[(close + 2)...].firstIndex(of: ")") {
                     flush()
                     let label = String(chars[(i + 1)..<close])
                     let url = String(chars[(close + 2)..<end]).trimmingCharacters(in: .whitespaces)
                     let safe = Validation.safeLink(url)
-                    for var r in parseInline(label) {
+                    for var r in parseInline(label, allowLinks: false) {
                         r.bold = r.bold || style.bold; r.italic = r.italic || style.italic
                         r.underline = r.underline || style.underline; r.strike = r.strike || style.strike
                         r.highlight = r.highlight || style.highlight
@@ -305,21 +355,26 @@ public enum Markdown {
                     i = end + 1; continue
                 }
             }
-            var matched = false
-            for (token, keyPath) in [("**", \InlineRun.bold), ("__", \InlineRun.bold), ("~~", \InlineRun.strike), ("==", \InlineRun.highlight)] as [(String, WritableKeyPath<InlineRun, Bool>)] where has(token, at: i) {
-                if style[keyPath: keyPath] || closes(token, after: i + 2) {
-                    flush(); style[keyPath: keyPath].toggle(); i += 2; matched = true
-                }
-                break
+            if has(tokenBoldStar, at: i), style.bold || lastDoubleStar >= i + 2 {
+                flush(); style.bold.toggle(); i += 2; continue
             }
-            if matched { continue }
-            if has("<u>", at: i), closes("</u>", after: i + 3) { flush(); style.underline = true; i += 3; continue }
-            if has("</u>", at: i), style.underline { flush(); style.underline = false; i += 4; continue }
+            if has(tokenBoldUnder, at: i), style.bold || lastDoubleUnder >= i + 2 {
+                flush(); style.bold.toggle(); i += 2; continue
+            }
+            if has(tokenStrike, at: i), style.strike || lastStrike >= i + 2 {
+                flush(); style.strike.toggle(); i += 2; continue
+            }
+            if has(tokenHighlight, at: i), style.highlight || lastHighlight >= i + 2 {
+                flush(); style.highlight.toggle(); i += 2; continue
+            }
+            if has(tokenUnderlineOpen, at: i), lastCloseU >= i + 3 { flush(); style.underline = true; i += 3; continue }
+            if has(tokenUnderlineClose, at: i), style.underline { flush(); style.underline = false; i += 4; continue }
             if ch == "*" || ch == "_" {
                 let prevIsWord = i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber)
-                let nextIsWord = i + 1 < chars.count && (chars[i + 1].isLetter || chars[i + 1].isNumber)
+                let nextIsWord = i + 1 < n && (chars[i + 1].isLetter || chars[i + 1].isNumber)
                 let intraword = ch == "_" && prevIsWord && nextIsWord
-                if !intraword, style.italic || (i + 1 < chars.count && chars[i + 1] != " " && closes(String(ch), after: i + 1)) {
+                let lastMatch = ch == "*" ? lastStar : lastUnder
+                if !intraword, style.italic || (i + 1 < n && chars[i + 1] != " " && lastMatch >= i + 1) {
                     flush(); style.italic.toggle(); i += 1; continue
                 }
             }

@@ -232,7 +232,7 @@ final class AgentModelTests: XCTestCase {
         let now = Date()
         var c = AgentClient(name: "T", preset: .test)
         XCTAssertEqual(c.connectionState(now: now), .setupNeeded, "a token alone is not a connection")
-        c.lastHandshakeAt = now; c.lastSeenAt = now
+        c.lastHandshakeAt = now; c.lastSeenAt = now; c.queryVerified = true
         XCTAssertEqual(c.connectionState(now: now), .connected)
         XCTAssertEqual(c.connectionState(now: now.addingTimeInterval(3600)), .offline)
         c.isPaused = true

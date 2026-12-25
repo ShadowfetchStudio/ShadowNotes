@@ -10,6 +10,7 @@ public enum NotePatch {
     /// - Parameter selected: indices of the operations to apply; `nil` applies all.
     public static func apply(_ ops: [NotePatchOp], selected: Set<Int>? = nil, title: String, blocks: [ContentBlock]) throws -> Outcome {
         var out = Outcome(title: title, blocks: blocks)
+        var existingIDs = Set(out.blocks.map(\.id))
         for (index, op) in ops.enumerated() where selected?.contains(index) ?? true {
             func position(of id: UUID?) throws -> Int {
                 guard let id, let i = out.blocks.firstIndex(where: { $0.id == id }) else {
@@ -17,9 +18,9 @@ public enum NotePatch {
                 }
                 return i
             }
-            let fresh = op.blocks.map { block -> ContentBlock in
+            let fresh: [ContentBlock] = op.blocks.map { block in
                 var b = block
-                if out.blocks.contains(where: { $0.id == b.id }) { b.id = UUID() }
+                if !existingIDs.insert(b.id).inserted { b.id = UUID(); existingIDs.insert(b.id) }
                 return b
             }
             switch op.op {
@@ -36,7 +37,9 @@ public enum NotePatch {
                 out.blocks[i] = replacement
                 out.blocks.insert(contentsOf: fresh.dropFirst(), at: i + 1)
             case .delete:
-                out.blocks.remove(at: try position(of: op.blockID))
+                let i = try position(of: op.blockID)
+                existingIDs.remove(out.blocks[i].id)
+                out.blocks.remove(at: i)
             case .setTitle:
                 out.title = Validation.cleanTitle(op.title ?? "")
             }

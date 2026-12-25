@@ -69,6 +69,8 @@ enum Schema {
             tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3 4');
         """,
         "ALTER TABLE agent_clients ADD COLUMN allows_binary INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE agent_clients ADD COLUMN query_verified INTEGER NOT NULL DEFAULT 0;",
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('needs_search_rowid_rebuild', '1');",
     ]
 
     static func migrate(_ db: Database) throws {

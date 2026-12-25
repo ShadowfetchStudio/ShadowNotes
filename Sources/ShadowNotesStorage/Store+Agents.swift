@@ -19,9 +19,12 @@ extension Store {
         SHA256.hash(data: Data((salt + ":" + token).utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func randomToken() -> String {
+    static func randomToken() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else {
+            throw StorageError("crypto_error", "ShadowNotes could not generate a secure connection token (error \(status)).")
+        }
         return "sn1_" + Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
@@ -37,7 +40,7 @@ extension Store {
         AgentClient(id: r.uuid("id"), name: r.string("name"), preset: AgentPreset(rawValue: r.string("preset")) ?? .other,
                     permission: AgentPermission(rawValue: r.string("permission")) ?? .readOnly, createdAt: r.date("created_at"),
                     expiresAt: r.optDate("expires_at"), revokedAt: r.optDate("revoked_at"), isPaused: r.bool("paused"),
-                    lastSeenAt: r.optDate("last_seen_at"), lastHandshakeAt: r.optDate("last_handshake_at"),
+                    lastSeenAt: r.optDate("last_seen_at"), queryVerified: r.bool("query_verified"), lastHandshakeAt: r.optDate("last_handshake_at"),
                     lastClientInfo: r.optString("last_client_info"), sendsDataOffDevice: r.bool("off_device"), includesInbox: r.bool("includes_inbox"), allowsBinary: r.bool("allows_binary"))
     }
 
@@ -65,7 +68,7 @@ extension Store {
         try sync {
             let name = Validation.cleanTitle(client.name)
             guard !name.isEmpty else { throw StorageError("invalid_argument", "Give the agent a name.") }
-            let token = Self.randomToken(), salt = UUID().uuidString
+            let token = try Self.randomToken(), salt = UUID().uuidString
             try db.transaction {
                 try db.run("""
                     INSERT INTO agent_clients(id, name, preset, permission, token_hash, token_salt, created_at, expires_at, paused, off_device, includes_inbox, allows_binary)
@@ -101,8 +104,8 @@ extension Store {
     public func rotateAgentToken(_ id: UUID) throws -> String {
         try sync {
             guard agentClient(id) != nil else { throw StorageError.notFound("That agent") }
-            let token = Self.randomToken(), salt = UUID().uuidString
-            try db.run("UPDATE agent_clients SET token_hash = ?, token_salt = ?, revoked_at = NULL, last_handshake_at = NULL WHERE id = ?", [Self.hash(token: token, salt: salt), salt, id])
+            let token = try Self.randomToken(), salt = UUID().uuidString
+            try db.run("UPDATE agent_clients SET token_hash = ?, token_salt = ?, revoked_at = NULL, query_verified = 0, last_handshake_at = NULL WHERE id = ?", [Self.hash(token: token, salt: salt), salt, id])
             notify([.agents])
             return token
         }
@@ -138,12 +141,14 @@ extension Store {
         }
     }
 
-    public func recordAgentSeen(_ id: UUID, handshake: Bool, clientInfo: String?) {
+    public func recordAgentSeen(_ id: UUID, handshake: Bool, query: Bool = false, clientInfo: String?) {
         sync {
             let t = now()
             if handshake {
                 try? db.run("UPDATE agent_clients SET last_seen_at = ?, last_handshake_at = ?, last_client_info = COALESCE(?, last_client_info) WHERE id = ?",
                             [t, t, clientInfo.map { String(Validation.cleanTitle($0).prefix(120)) }, id])
+            } else if query {
+                try? db.run("UPDATE agent_clients SET last_seen_at = ?, query_verified = (last_handshake_at IS NOT NULL) WHERE id = ?", [t, id])
             } else {
                 try? db.run("UPDATE agent_clients SET last_seen_at = ? WHERE id = ?", [t, id])
             }
@@ -151,13 +156,10 @@ extension Store {
         }
     }
 
-    /// The set of items a client may read, with notebook grants expanded to sub-notebooks.
+    /// Each checked notebook is independent, including children created after consent.
     public func accessScope(for client: AgentClient) -> AccessScope {
-        sync {
-            var notebooks = Set<UUID>()
-            for nb in client.notebookIDs { notebooks.formUnion(descendantNotebookIDs(of: nb)) }
-            return AccessScope(includesInbox: client.includesInbox, notebookIDs: notebooks, itemIDs: Set(client.itemIDs))
-        }
+        AccessScope(includesInbox: client.includesInbox, notebookIDs: Set(client.notebookIDs),
+                    itemIDs: Set(client.itemIDs))
     }
 
     // MARK: - Activity
@@ -212,14 +214,25 @@ extension Store {
         sync { (try? db.first("SELECT * FROM proposals WHERE id = ?", [id]) { Self.proposal($0) }) ?? nil }
     }
 
+    public func proposal(clientID: UUID, idempotencyKey: String) -> Proposal? {
+        sync { (try? db.first("SELECT * FROM proposals WHERE client_id = ? AND idempotency_key = ?", [clientID, idempotencyKey]) { Self.proposal($0) }) ?? nil }
+    }
+
     public var pendingProposalCount: Int { sync { (try? db.scalarInt("SELECT COUNT(*) FROM proposals WHERE status = 'pending'")) ?? 0 } }
 
     /// Stores a proposal. With an idempotency key, a retried submission returns the original instead of creating a duplicate.
-    public func submitProposal(_ proposal: Proposal) throws -> Proposal {
+    /// When `maxPending` is supplied, the pending-proposal quota is enforced atomically *after* idempotency deduplication.
+    public func submitProposal(_ proposal: Proposal, maxPending: Int? = nil) throws -> Proposal {
         try sync {
             if let key = proposal.idempotencyKey,
                let existing = try db.first("SELECT * FROM proposals WHERE client_id = ? AND idempotency_key = ?", [proposal.clientID, key], { Self.proposal($0) }) ?? nil {
                 return existing
+            }
+            if let maxPending {
+                let current = try db.scalarInt("SELECT COUNT(*) FROM proposals WHERE client_id = ? AND status = 'pending'", [proposal.clientID])
+                guard current < maxPending else {
+                    throw StorageError("rate_limited", "\(maxPending) suggestions from this connection are still waiting for the user. Wait until some are reviewed.")
+                }
             }
             try db.run("""
                 INSERT INTO proposals(id, client_id, client_name, kind, status, created_at, target_notebook_id, target_item_id, base_revision, payload, idempotency_key)
@@ -306,7 +319,10 @@ extension Store {
                 case .attachment:
                     guard let attachmentID = payload.attachmentID, let a = attachment(attachmentID) else { conflict = "The file for this suggestion is no longer available."; return }
                     let block = ContentBlock(kind: a.category.blockKind, attachmentID: a.id, caption: "")
-                    if let target = p.targetItemID, let current = item(target), current.kind == .note, current.trashedAt == nil {
+                    if let target = p.targetItemID {
+                        guard let current = item(target), current.kind == .note, current.trashedAt == nil else {
+                            conflict = "The note this file was for no longer exists."; return
+                        }
                         result.preEditRevisionID = try snapshot(current, reason: "Before a file from \(p.clientName)")
                         try saveNote(target, blocks: try blocks(of: target) + [block])
                     } else {
@@ -333,20 +349,22 @@ extension Store {
     @discardableResult
     public func acceptConflictAsNewNote(_ id: UUID) throws -> Proposal {
         try sync {
-            guard let p = proposal(id), p.kind == .editNote, p.status == .conflict || p.status == .pending,
-                  let target = p.targetItemID, let current = item(target) else { throw StorageError("invalid_state", "That suggestion cannot be saved as a new note.") }
-            var blocks = try blocks(of: target)
-            var title = current.title
-            // Apply what still applies; changes whose blocks are gone are added at the end so nothing the agent wrote is lost.
-            for op in p.payload.patch ?? [] {
-                if let outcome = try? NotePatch.apply([op], title: title, blocks: blocks) { title = outcome.title; blocks = outcome.blocks }
-                else { blocks.append(contentsOf: op.blocks) }
+            try db.transaction {
+                guard let p = proposal(id), p.kind == .editNote, p.status == .conflict || p.status == .pending,
+                      let target = p.targetItemID, let current = item(target) else { throw StorageError("invalid_state", "That suggestion cannot be saved as a new note.") }
+                var blocks = try blocks(of: target)
+                var title = current.title
+                // Apply what still applies; changes whose blocks are gone are added at the end so nothing the agent wrote is lost.
+                for op in p.payload.patch ?? [] {
+                    if let outcome = try? NotePatch.apply([op], title: title, blocks: blocks) { title = outcome.title; blocks = outcome.blocks }
+                    else { blocks.append(contentsOf: op.blocks) }
+                }
+                let note = try createNote(in: current.notebookID, title: (title.isEmpty ? "Untitled" : title) + " (suggested by \(p.clientName))",
+                                          blocks: try Validation.sanitizeBlocks(blocks, regenerateIDs: true), provenance: .agent, sourceName: p.clientName)
+                try finish(id, status: .accepted, result: ProposalResult(createdItemID: note.id), detail: "Saved as a separate note because the original changed.")
+                notify([.proposals, .items])
+                return proposal(id) ?? p
             }
-            let note = try createNote(in: current.notebookID, title: (title.isEmpty ? "Untitled" : title) + " (suggested by \(p.clientName))",
-                                      blocks: try Validation.sanitizeBlocks(blocks, regenerateIDs: true), provenance: .agent, sourceName: p.clientName)
-            try finish(id, status: .accepted, result: ProposalResult(createdItemID: note.id), detail: "Saved as a separate note because the original changed.")
-            notify([.proposals, .items])
-            return proposal(id) ?? p
         }
     }
 
@@ -386,7 +404,11 @@ extension Store {
             }
         }
         if overlaps(dx, dy) { dx = taken.maxX + 100 - incoming.minX; dy = taken.minY - incoming.minY }
+        let limit = Limits.boardCoordinateLimit - 100
         guard dx != 0 || dy != 0 else { return }
-        for i in nodes.indices { nodes[i].x += dx; nodes[i].y += dy }
+        for i in nodes.indices {
+            nodes[i].x = min(max(nodes[i].x + dx, -limit), limit)
+            nodes[i].y = min(max(nodes[i].y + dy, -limit), limit)
+        }
     }
 }

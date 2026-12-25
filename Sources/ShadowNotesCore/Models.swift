@@ -212,12 +212,14 @@ public struct ContentBlock: Identifiable, Codable, Hashable, Sendable {
         if !table.isEmpty { try c.encode(table, forKey: .table) }
     }
 
-    /// Plain text used for excerpts and the search index.
+    /// Plain text used for excerpts and the search index. Internal `shadownotes://` URLs are excluded so private IDs never enter full-text search.
     public var plainText: String {
         switch kind {
         case .code: return code
         case .table: return table.map { $0.joined(separator: " ") }.joined(separator: "\n")
-        case .link: return [linkTitle, linkSummary, url].filter { !$0.isEmpty }.joined(separator: " ")
+        case .link:
+            let searchableURL = url.lowercased().hasPrefix("\(ItemLink.scheme):") ? "" : url
+            return [linkTitle, linkSummary, searchableURL].filter { !$0.isEmpty }.joined(separator: " ")
         case .divider: return ""
         case .image, .video, .audio, .pdf, .file: return [caption, altText].filter { !$0.isEmpty }.joined(separator: " ")
         default: return runs.map(\.text).joined()
@@ -359,7 +361,7 @@ public struct BoardNode: Identifiable, Codable, Hashable, Sendable {
     public var plainText: String {
         var parts = [text]
         parts.append(contentsOf: checklist.map(\.text))
-        if !url.isEmpty { parts.append(url) }
+        if !url.isEmpty, !url.lowercased().hasPrefix("\(ItemLink.scheme):") { parts.append(url) }
         return parts.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }
@@ -410,14 +412,19 @@ public struct BoardChange: Codable, Hashable, Sendable {
     public func apply(to doc: inout BoardDocument) {
         let deadNodes = Set(deleteNodeIDs)
         let deadEdges = Set(deleteEdgeIDs)
-        doc.nodes.removeAll { deadNodes.contains($0.id) }
-        doc.edges.removeAll { deadEdges.contains($0.id) || deadNodes.contains($0.from) || deadNodes.contains($0.to) }
-        for node in upsertNodes {
-            if let i = doc.nodes.firstIndex(where: { $0.id == node.id }) { doc.nodes[i] = node } else { doc.nodes.append(node) }
+        if !deadNodes.isEmpty { doc.nodes.removeAll { deadNodes.contains($0.id) } }
+        if !deadNodes.isEmpty || !deadEdges.isEmpty {
+            doc.edges.removeAll { deadEdges.contains($0.id) || deadNodes.contains($0.from) || deadNodes.contains($0.to) }
         }
-        let ids = Set(doc.nodes.map(\.id))
-        for edge in upsertEdges where ids.contains(edge.from) && ids.contains(edge.to) {
-            if let i = doc.edges.firstIndex(where: { $0.id == edge.id }) { doc.edges[i] = edge } else { doc.edges.append(edge) }
+        var nodeIndex = Dictionary(uniqueKeysWithValues: doc.nodes.enumerated().map { ($0.element.id, $0.offset) })
+        for node in upsertNodes {
+            if let i = nodeIndex[node.id] { doc.nodes[i] = node }
+            else { nodeIndex[node.id] = doc.nodes.count; doc.nodes.append(node) }
+        }
+        var edgeIndex = Dictionary(uniqueKeysWithValues: doc.edges.enumerated().map { ($0.element.id, $0.offset) })
+        for edge in upsertEdges where edge.from != edge.to && nodeIndex[edge.from] != nil && nodeIndex[edge.to] != nil {
+            if let i = edgeIndex[edge.id] { doc.edges[i] = edge }
+            else { edgeIndex[edge.id] = doc.edges.count; doc.edges.append(edge) }
         }
     }
 

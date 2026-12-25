@@ -38,13 +38,14 @@ public final class AppServices: ObservableObject {
     @Published public var banner: Banner?
     @Published public var previewAttachmentID: UUID?
     @Published public var indexingRemaining = 0
-    /// Bumped whenever attachments change so media views re-resolve their files.
+    /// Bumped only when an attachment's underlying file changes (relink, convert, restore), never during background OCR.
     @Published public var attachmentGeneration = 0
+    @Published public private(set) var attachmentRevisions: [UUID: Int] = [:]
 
     /// Set by the main window: navigates to an item.
     public var openItem: (UUID) -> Void = { _ in }
     public var bannerAction: (() -> Void)?
-    private let cancelImport = AtomicFlag()
+    private var activeImportCancels: [UUID: AtomicFlag] = [:]
     private var observers: [NSObjectProtocol] = []
 
     public init(store: Store) {
@@ -55,18 +56,39 @@ public final class AppServices: ObservableObject {
         pendingProposals = store.pendingProposalCount
         indexer.recognizesTextInImages = Preferences.recognizeTextInImages
         indexer.onProgress = { [weak self] p in
-            Task { @MainActor in self?.indexingRemaining = p.isRunning ? p.remaining : 0 }
+            Task { @MainActor in
+                let remaining = p.isRunning ? p.remaining : 0
+                if self?.indexingRemaining != remaining { self?.indexingRemaining = remaining }
+            }
         }
         observers.append(NotificationCenter.default.addObserver(forName: Store.didChangeNotification, object: store, queue: .main) { [weak self] note in
             guard let change = note.userInfo?["change"] as? StoreChange else { return }
-            let attachments = change.scopes.contains(.attachments), proposals = change.scopes.contains(.proposals)
-            guard attachments || proposals else { return }
+            guard change.scopes.contains(.proposals) else { return }
             Task { @MainActor in
                 guard let self else { return }
-                if attachments { self.attachmentGeneration += 1 }
-                if proposals { self.pendingProposals = self.store.pendingProposalCount }
+                let next = self.store.pendingProposalCount
+                if self.pendingProposals != next { self.pendingProposals = next }
             }
         })
+    }
+
+    deinit { for o in observers { NotificationCenter.default.removeObserver(o) } }
+
+    public func attachmentRevision(for id: UUID) -> Int {
+        attachmentRevisions[id] ?? 0
+    }
+
+    public func notifyAttachmentFileChanged(_ id: UUID) {
+        thumbnails.invalidate(id)
+        try? FileManager.default.removeItem(at: store.paths.caches.appendingPathComponent("Open/\(id.uuidString)", isDirectory: true))
+        attachmentRevisions[id, default: 0] += 1
+        attachmentGeneration += 1
+    }
+
+    /// Opens the attachment preview sheet only in the originating window.
+    public func openPreview(_ attachmentID: UUID, from window: NSWindow? = nil) {
+        let target = window ?? NSApp.keyWindow
+        NotificationCenter.default.post(name: .openAttachmentPreview, object: self, userInfo: ["attachmentID": attachmentID, "window": target as Any])
     }
 
     // MARK: Agents
@@ -101,6 +123,7 @@ public final class AppServices: ObservableObject {
     /// The loopback HTTP listener (127.0.0.1 only). Off unless the user switches it on.
     public func setHTTPEnabled(_ on: Bool) {
         Preferences.agentHTTPEnabled = on
+        bridgeError = nil
         if on, agentsEnabled {
             do { try bridge.startHTTP(port: UInt16(Preferences.agentHTTPPort)); httpPort = bridge.httpPort } catch {
                 httpPort = nil
@@ -131,7 +154,9 @@ public final class AppServices: ObservableObject {
 
     public var isImporting: Bool { importJobs.contains { !$0.isFinished } }
 
-    public func cancelImports() { cancelImport.value = true }
+    public func cancelImports() {
+        for flag in activeImportCancels.values { flag.value = true }
+    }
 
     /// Expands folders into their regular files (hidden files and links skipped, bounded).
     nonisolated static func expand(_ urls: [URL], limit: Int = 2_000) -> [URL] {
@@ -156,8 +181,10 @@ public final class AppServices: ObservableObject {
     public func importFiles(_ urls: [URL], mode: ImportMode? = nil) async -> [Attachment] {
         let mode = mode ?? Preferences.importMode
         let store = self.store
-        cancelImport.value = false
-        let cancel = cancelImport
+        let batchID = UUID()
+        let cancel = AtomicFlag()
+        activeImportCancels[batchID] = cancel
+        defer { activeImportCancels.removeValue(forKey: batchID) }
         let files = await Task.detached { Self.expand(urls) }.value
         var imported: [Attachment] = []
         var failures: [String] = []
@@ -271,8 +298,24 @@ public final class AppServices: ObservableObject {
         panel.message = "Choose the file “\(a.filename)” now points to."
         panel.canChooseDirectories = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do { try store.relink(a.id, to: url); thumbnails.purgeMemory() } catch { report(error) }
+        do {
+            try store.relink(a.id, to: url)
+            notifyAttachmentFileChanged(a.id)
+            indexer.kick()
+        } catch { report(error) }
     }
+
+    public func convertLinkedToCopied(_ a: Attachment) {
+        do {
+            try store.convertLinkedToCopied(a.id)
+            notifyAttachmentFileChanged(a.id)
+            indexer.kick()
+        } catch { report(error) }
+    }
+}
+
+public extension Notification.Name {
+    static let openAttachmentPreview = Notification.Name("ShadowNotesOpenAttachmentPreview")
 }
 
 /// A lock-protected boolean shared between the main actor and background import work.

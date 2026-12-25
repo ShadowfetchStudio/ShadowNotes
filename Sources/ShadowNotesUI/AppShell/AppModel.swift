@@ -75,11 +75,11 @@ public final class AppModel: ObservableObject {
     @Published public var sort: ItemSort = .updated { didSet { if sort != oldValue { reloadItems() } } }
     @Published public var viewMode: ListViewMode = .list
 
-    @Published public var searchText = "" { didSet { if searchText != oldValue { scheduleSearch() } } }
-    @Published public var searchEverywhere = true { didSet { if searchEverywhere != oldValue { runSearch() } } }
-    @Published public var filterKind: ItemKind? { didSet { if filterKind != oldValue { runSearch() } } }
-    @Published public var filterHasMedia = false { didSet { if filterHasMedia != oldValue { runSearch() } } }
-    @Published public var filterEdited: EditedWithin = .any { didSet { if filterEdited != oldValue { runSearch() } } }
+    @Published public var searchText = "" { didSet { if searchText != oldValue, !suppressSearchTrigger { scheduleSearch() } } }
+    @Published public var searchEverywhere = true { didSet { if searchEverywhere != oldValue, !suppressSearchTrigger { runSearch() } } }
+    @Published public var filterKind: ItemKind? { didSet { if filterKind != oldValue, !suppressSearchTrigger { runSearch() } } }
+    @Published public var filterHasMedia = false { didSet { if filterHasMedia != oldValue, !suppressSearchTrigger { runSearch() } } }
+    @Published public var filterEdited: EditedWithin = .any { didSet { if filterEdited != oldValue, !suppressSearchTrigger { runSearch() } } }
     @Published public var searchFocused = false
 
     @Published public private(set) var items: [ItemSummary] = []
@@ -98,6 +98,8 @@ public final class AppModel: ObservableObject {
 
     private var observer: NSObjectProtocol?
     private var reloadScheduled = false
+    private var pendingScopes: Set<StoreChange.Scope> = []
+    private var suppressSearchTrigger = false
     private var searchWork: DispatchWorkItem?
     private var searchGeneration = 0
 
@@ -147,13 +149,39 @@ public final class AppModel: ObservableObject {
     }
 
     private func storeChanged(_ change: StoreChange) {
+        let relevant: Set<StoreChange.Scope> = [.items, .content, .notebooks, .tags, .collections]
+        let matched = change.scopes.intersection(relevant)
+        guard !matched.isEmpty else { return }
+        pendingScopes.formUnion(matched)
         guard !reloadScheduled else { return }
         reloadScheduled = true
-        // Coalesce bursts (typing autosaves, imports) into one refresh.
+        // Coalesce bursts (typing autosaves, imports) into one targeted refresh.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             guard let self else { return }
             self.reloadScheduled = false
-            self.reloadAll()
+            let scopes = self.pendingScopes
+            self.pendingScopes.removeAll()
+            self.reload(scopes: scopes)
+        }
+    }
+
+    private func reload(scopes: Set<StoreChange.Scope>) {
+        if scopes.contains(.notebooks) {
+            notebooks = store.notebooks()
+            if case .scope(.notebook(let id)) = sidebar, !notebooks.contains(where: { $0.id == id }) { sidebar = .scope(.allNotes) }
+        }
+        if scopes.contains(.tags) {
+            tags = store.tags()
+        }
+        if scopes.contains(.collections) {
+            smartCollections = store.smartCollections()
+            if case .smart(let id) = sidebar, !smartCollections.contains(where: { $0.id == id }) { sidebar = .scope(.allNotes) }
+        }
+        if scopes.contains(.items) || scopes.contains(.notebooks) {
+            counts = store.counts()
+        }
+        if scopes.contains(.items) || scopes.contains(.content) || scopes.contains(.tags) || scopes.contains(.notebooks) {
+            reloadItems()
         }
     }
 
@@ -241,7 +269,7 @@ public final class AppModel: ObservableObject {
         let generation = searchGeneration, store = store
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = store.search(query)
-            DispatchQueue.main.async { [weak self = self] in
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.searchGeneration == generation else { return }
                 self.hits = result
             }
@@ -254,7 +282,14 @@ public final class AppModel: ObservableObject {
     }
 
     func clearSearch() {
+        searchWork?.cancel()
+        searchWork = nil
+        searchGeneration += 1
+        suppressSearchTrigger = true
         searchText = ""; filterKind = nil; filterHasMedia = false; filterEdited = .any
+        suppressSearchTrigger = false
+        hits = nil
+        reloadItems()
     }
 
     func saveSearchAsCollection(named name: String) {
@@ -406,12 +441,29 @@ public final class AppModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
         panel.prompt = "Export"
-        panel.message = "Choose a folder for the exported notes."
+        panel.message = "Choose a folder for the exported items."
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         let notes = ids.filter { store.item($0)?.kind == .note }
+        let boards = ids.filter { store.item($0)?.kind == .board }
         do {
-            let urls = try store.exportNotes(notes, to: dir, format: format)
-            services.notice("Exported \(urls.count) note\(urls.count == 1 ? "" : "s").", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [dir] : urls) }
+            var urls = notes.isEmpty ? [] : try store.exportNotes(notes, to: dir, format: format)
+            for boardID in boards {
+                guard let board = try? store.board(boardID) else { continue }
+                let ext = format == .markdown ? "md" : "txt"
+                let base = Validation.sanitizeFilename(board.item.displayTitle)
+                var dest = dir.appendingPathComponent("\(base).\(ext)")
+                var suffix = 2
+                while FileManager.default.fileExists(atPath: dest.path) {
+                    dest = dir.appendingPathComponent("\(base) \(suffix).\(ext)")
+                    suffix += 1
+                }
+                let text = BoardOutline.markdown(title: board.item.title, doc: board.document, itemTitle: { self.store.item($0)?.displayTitle })
+                try Data(text.utf8).write(to: dest, options: .atomic)
+                urls.append(dest)
+            }
+            let count = urls.count
+            let noun = boards.isEmpty ? (count == 1 ? "note" : "notes") : (notes.isEmpty ? (count == 1 ? "board" : "boards") : (count == 1 ? "item" : "items"))
+            services.notice("Exported \(count) \(noun).", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [dir] : urls) }
         } catch { services.report(error) }
     }
 

@@ -35,6 +35,7 @@ public struct AgentInboxView: View {
             }
         }
         .background(Theme.paper)
+        .overlay(alignment: .top) { BannerView().padding(.top, 8) }
         .onAppear { reload() }
         .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { note in
             if let change = note.userInfo?["change"] as? StoreChange, change.scopes.contains(.proposals) { reload() }
@@ -149,6 +150,7 @@ private struct ProposalDetailView: View {
     @State private var nodeSelection: Set<UUID> = []
     @State private var edgeSelection: Set<UUID> = []
     @State private var currentBlocks: [ContentBlock] = []
+    @State private var boardNodeTitles: [UUID: String] = [:]
     @State private var editing = false
     @State private var editTitle = ""
     @State private var editText = ""
@@ -347,9 +349,7 @@ private struct ProposalDetailView: View {
 
     private func nodeName(_ id: UUID) -> String {
         if let n = nodes.first(where: { $0.id == id }) { return "“\(String(n.text.prefix(30)))”" }
-        if let board = proposal.targetItemID, let doc = try? services.store.board(board).document, let n = doc.nodes.first(where: { $0.id == id }) {
-            return "“\(String(n.text.prefix(30)))”"
-        }
+        if let title = boardNodeTitles[id] { return "“\(title)”" }
         return "a card that no longer exists"
     }
 
@@ -425,6 +425,9 @@ private struct ProposalDetailView: View {
         if proposal.kind == .editNote, let target = proposal.targetItemID {
             NotificationCenter.default.post(name: .flushEditors, object: nil)
             currentBlocks = (try? services.store.note(target).blocks) ?? []
+        } else if proposal.kind == .boardChanges, let target = proposal.targetItemID {
+            let doc = (try? services.store.board(target).document) ?? BoardDocument()
+            boardNodeTitles = Dictionary(doc.nodes.map { ($0.id, String($0.text.prefix(30))) }, uniquingKeysWith: { a, _ in a })
         }
     }
 

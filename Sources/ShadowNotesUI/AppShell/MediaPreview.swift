@@ -90,7 +90,7 @@ struct MediaPreviewView: View {
             }
         } else {
             EmptyStateView(symbol: "questionmark.folder", title: "File not found",
-                           message: "The original file was moved or deleted. Use “Locate File…” on the attachment to reconnect it.")
+                           message: "The original file was moved or deleted. Use “Relink…” on the attachment to reconnect it.")
         }
     }
 }
@@ -105,7 +105,13 @@ struct ZoomableImage: NSViewRepresentable {
     let url: URL
     let request: ZoomRequest
 
-    final class Coordinator { var lastRequest: UUID?; var didFit = false }
+    final class Coordinator {
+        var lastRequest: UUID?
+        var didFit = false
+        var loadedURL: URL?
+        var loadTask: Task<Void, Never>?
+        deinit { loadTask?.cancel() }
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -118,18 +124,38 @@ struct ZoomableImage: NSViewRepresentable {
         let imageView = NSImageView()
         imageView.imageScaling = .scaleNone
         imageView.animates = true
-        if let image = NSImage(contentsOf: url) {
-            // Use pixel dimensions so 1× zoom means actual size.
-            if let rep = image.representations.first, rep.pixelsWide > 0 { image.size = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh) }
-            imageView.image = image
-            imageView.frame = NSRect(origin: .zero, size: image.size)
-        }
         scroll.documentView = imageView
         context.coordinator.lastRequest = request.id
+        load(url, into: scroll, imageView: imageView, coordinator: context.coordinator)
         return scroll
     }
 
+    private func load(_ url: URL, into scroll: NSScrollView, imageView: NSImageView, coordinator: Coordinator) {
+        coordinator.loadedURL = url
+        coordinator.loadTask?.cancel()
+        coordinator.loadTask = Task.detached(priority: .userInitiated) {
+            let image = NSImage(contentsOf: url)
+            if let image, let rep = image.representations.first, rep.pixelsWide > 0 {
+                image.size = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard coordinator.loadedURL == url else { return }
+                imageView.image = image
+                imageView.frame = NSRect(origin: .zero, size: image?.size ?? .zero)
+                coordinator.didFit = false
+                if scroll.contentSize.width > 10 {
+                    coordinator.didFit = true
+                    fit(scroll)
+                }
+            }
+        }
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        if context.coordinator.loadedURL != url, let imageView = scroll.documentView as? NSImageView {
+            load(url, into: scroll, imageView: imageView, coordinator: context.coordinator)
+        }
         guard let doc = scroll.documentView, doc.frame.width > 0 else { return }
         if !context.coordinator.didFit, scroll.contentSize.width > 10 {
             context.coordinator.didFit = true
@@ -138,7 +164,12 @@ struct ZoomableImage: NSViewRepresentable {
         guard context.coordinator.lastRequest != request.id else { return }
         context.coordinator.lastRequest = request.id
         if request.fit { fit(scroll) } else {
-            scroll.animator().magnification = min(scroll.maxMagnification, max(scroll.minMagnification, scroll.magnification * request.factor))
+            let target = min(scroll.maxMagnification, max(scroll.minMagnification, scroll.magnification * request.factor))
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                scroll.magnification = target
+            } else {
+                scroll.animator().magnification = target
+            }
         }
     }
 
@@ -206,13 +237,18 @@ public struct QuickCaptureView: View {
         .padding(14)
         .frame(width: 340)
         .frame(minHeight: 220)
+        .overlay(alignment: .top) { if !inMenuBar { BannerView().padding(.top, 8) } }
         .onAppear { focused = true }
     }
 
     private func openMain() {
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("main") == true }) { window.makeKeyAndOrderFront(nil) }
-        else { openWindow(id: "main") }
+        if let window = NSApp.windows.first(where: { ($0.isVisible || $0.isMiniaturized) && $0.identifier?.rawValue.hasPrefix("main") == true }) {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
+        }
     }
 
     private func save() {
@@ -235,22 +271,46 @@ public struct QuickCaptureView: View {
 public struct DetachedItemView: View {
     @EnvironmentObject private var services: AppServices
     let itemID: UUID?
+    @State private var item: ItemSummary?
+    @State private var window: NSWindow?
+    @State private var previewAttachmentID: UUID?
+
     public init(itemID: UUID?) { self.itemID = itemID }
 
     public var body: some View {
         Group {
-            if let itemID, let item = services.store.item(itemID) {
+            if let itemID, let current = item ?? services.store.item(itemID) {
                 Group {
-                    if item.kind == .board { BoardWorkspaceView(boardID: itemID) } else { NoteEditorView(noteID: itemID) }
+                    if current.kind == .board { BoardWorkspaceView(boardID: itemID) } else { NoteEditorView(noteID: itemID) }
                 }
-                .navigationTitle(item.displayTitle)
+                .navigationTitle(current.displayTitle)
             } else {
                 EmptyStateView(symbol: "doc.questionmark", title: "This item is no longer here", message: "It may have been deleted.")
             }
         }
         .frame(minWidth: 480, minHeight: 360)
         .background(Theme.paper)
+        .background(WindowAccessor(window: $window))
         .overlay(alignment: .top) { BannerView().padding(.top, 8) }
-        .sheet(item: Binding(get: { services.previewAttachmentID.map(IdentifiedID.init) }, set: { services.previewAttachmentID = $0?.id })) { MediaPreviewView(attachmentID: $0.id) }
+        .sheet(item: Binding(get: { previewAttachmentID.map(IdentifiedID.init) }, set: { previewAttachmentID = $0?.id })) { MediaPreviewView(attachmentID: $0.id) }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { note in
+            guard let itemID, let change = note.userInfo?["change"] as? StoreChange,
+                  change.itemIDs.contains(itemID) || change.scopes.contains(.items) else { return }
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .openAttachmentPreview, object: services)) { note in
+            guard let id = note.userInfo?["attachmentID"] as? UUID else { return }
+            let target = note.userInfo?["window"] as? NSWindow
+            if target === window || (target == nil && window?.isKeyWindow == true) { previewAttachmentID = id }
+        }
+        .focusedSceneValue(\.appServices, services)
+        .focusedSceneValue(\.activeItemID, itemID)
+        .focusedSceneValue(\.activeItemKind, (item ?? itemID.flatMap { services.store.item($0) })?.kind)
+        .focusedSceneValue(\.activeItemIsTrashed, (item ?? itemID.flatMap { services.store.item($0) })?.trashedAt != nil)
+    }
+
+    private func refresh() {
+        item = itemID.flatMap { services.store.item($0) }
     }
 }

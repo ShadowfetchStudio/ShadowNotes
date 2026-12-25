@@ -66,9 +66,9 @@ extension Store {
             try db.transaction {
                 try insertItem(item)
                 try writeBlocks(clean, itemID: id)
-                if !tags.isEmpty { try setTags(tags, for: id) }
                 try refreshDerived(noteID: id, blocks: clean)
-                if tags.isEmpty { try insertSearchEntry(id) } // setTags already indexed tagged notes
+                if !tags.isEmpty { try setTags(tags, for: id) }
+                else { try insertSearchEntry(id) } // setTags reindexes after refreshDerived populated attachment_refs
             }
             notify([.items, .content], items: [id])
             return self.item(id) ?? item
@@ -232,8 +232,9 @@ extension Store {
                 try insertItem(item)
                 try db.run("UPDATE items SET viewport = ? WHERE id = ?", [try JSON.string(document.viewport), id])
                 try writeBoardChange(BoardChange(upsertNodes: document.nodes, upsertEdges: document.edges), boardID: id)
-                try refreshDerived(boardID: id)
-                try reindex(id)
+                let savedDoc = try boardDocument(id)
+                try refreshDerived(boardID: id, preloaded: savedDoc)
+                try reindex(id, preloadedBoard: savedDoc)
             }
             notify([.items, .content], items: [id])
             return self.item(id) ?? item
@@ -263,11 +264,21 @@ extension Store {
             try db.run("DELETE FROM links WHERE owner_id = ? AND source_item_id = ?", [id, boardID])
         }
         var count = change.upsertNodes.isEmpty ? 0 : try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ?", [boardID])
+        var boardNodes: Set<UUID>? = nil
+        if change.upsertNodes.count > 16 {
+            boardNodes = Set(try db.query("SELECT id FROM nodes WHERE item_id = ?", [boardID]) { $0.uuid("id") })
+        }
         for raw in change.upsertNodes {
             let node = try Validation.sanitizeNode(raw)
-            let owner = try db.first("SELECT item_id FROM nodes WHERE id = ?", [node.id]) { $0.uuid("item_id") }
-            if let owner, owner != boardID { throw StorageError("invalid_argument", "A card ID is already used on another board.") }
-            if owner == nil {
+            let isAlreadyOnBoard: Bool
+            if let existingSet = boardNodes, existingSet.contains(node.id) {
+                isAlreadyOnBoard = true
+            } else {
+                let owner = try db.first("SELECT item_id FROM nodes WHERE id = ?", [node.id]) { $0.uuid("item_id") }
+                if let owner, owner != boardID { throw StorageError("invalid_argument", "A card ID is already used on another board.") }
+                isAlreadyOnBoard = (owner == boardID)
+            }
+            if !isAlreadyOnBoard {
                 count += 1
                 guard count <= Limits.maxNodesPerBoard else {
                     throw StorageError("too_large", "A board can hold at most \(Limits.maxNodesPerBoard) cards.")
@@ -275,6 +286,7 @@ extension Store {
                 guard try db.scalarInt("SELECT COUNT(*) FROM blocks WHERE id = ?", [node.id]) == 0 else {
                     throw StorageError("invalid_argument", "A card ID is already used by a note block.")
                 }
+                boardNodes?.insert(node.id)
             }
             try db.run("""
                 INSERT INTO nodes(id, item_id, x, y, w, h, z, payload) VALUES(?,?,?,?,?,?,?,?)
@@ -293,8 +305,13 @@ extension Store {
             if let owner = try db.first("SELECT item_id FROM edges WHERE id = ?", [edge.id], { $0.uuid("item_id") }), owner != boardID {
                 throw StorageError("invalid_argument", "A connection ID is already used on another board.")
             }
-            let endpoints = try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ? AND id IN (?, ?)", [boardID, edge.from, edge.to])
-            guard endpoints == 2 else { throw StorageError("invalid_argument", "A connection points at a card that is not on this board.") }
+            let bothExist: Bool
+            if let existingSet = boardNodes {
+                bothExist = existingSet.contains(edge.from) && existingSet.contains(edge.to)
+            } else {
+                bothExist = try db.scalarInt("SELECT COUNT(*) FROM nodes WHERE item_id = ? AND id IN (?, ?)", [boardID, edge.from, edge.to]) == 2
+            }
+            guard bothExist else { throw StorageError("invalid_argument", "A connection points at a card that is not on this board.") }
             try db.run("""
                 INSERT INTO edges(id, item_id, from_id, to_id, label, directed) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET from_id = excluded.from_id, to_id = excluded.to_id, label = excluded.label, directed = excluded.directed
@@ -302,8 +319,8 @@ extension Store {
         }
     }
 
-    func refreshDerived(boardID id: UUID) throws {
-        let doc = try boardDocument(id)
+    func refreshDerived(boardID id: UUID, preloaded: BoardDocument? = nil) throws {
+        let doc = try preloaded ?? boardDocument(id)
         let texts = doc.nodes.filter { $0.kind != .frame }.prefix(6).map { BoardOutline.title(of: $0) }
         let count = doc.nodes.count
         let excerpt = (count == 0 ? "Empty board" : "\(count) card\(count == 1 ? "" : "s")") + (texts.isEmpty ? "" : " · " + texts.joined(separator: " · "))
@@ -345,27 +362,39 @@ extension Store {
 
     // MARK: - Search index
 
-    /// Rebuilds the search row for one item from its current content.
-    func reindex(_ id: UUID) throws {
-        try db.run("DELETE FROM search WHERE item_id = ?", [id.uuidString])
-        try insertSearchEntry(id)
+    /// Removes the search row for one item in O(log N) via `items.rowid` when available.
+    func deleteSearchEntry(_ id: UUID, rowid: Int64? = nil) throws {
+        if let r = rowid ?? (try? db.first("SELECT rowid FROM items WHERE id = ?", [id], { $0.int64("rowid") })) {
+            try db.run("DELETE FROM search WHERE rowid = ?", [r])
+        } else {
+            try db.run("DELETE FROM search WHERE item_id = ?", [id.uuidString])
+        }
     }
 
-    // FTS5 scans the entire unindexed UUID column on DELETE. Fresh notes have no old row.
-    private func insertSearchEntry(_ id: UUID) throws {
-        guard let item = item(id), item.trashedAt == nil else { return }
+    /// Rebuilds the search row for one item from its current content.
+    func reindex(_ id: UUID, preloadedBoard: BoardDocument? = nil) throws {
+        try deleteSearchEntry(id)
+        try insertSearchEntry(id, preloadedBoard: preloadedBoard)
+    }
+
+    // Aligns `search.rowid` with `items.rowid` so updates and deletes use FTS5's O(log N) rowid B-tree instead of full table scans.
+    private func insertSearchEntry(_ id: UUID, preloadedBoard: BoardDocument? = nil) throws {
+        guard let row = try db.first("SELECT rowid, \(Self.itemColumns) FROM items WHERE id = ?", [id], { ($0.int64("rowid"), Self.item($0)) }) else { return }
+        let (rowid, item) = row
+        guard item.trashedAt == nil else { return }
         let body: String
         switch item.kind {
         case .note: body = try blocks(of: id).plainText
         case .board:
-            let doc = try boardDocument(id)
-            body = (doc.nodes.map(\.plainText) + doc.edges.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
+            let doc = try preloadedBoard ?? boardDocument(id)
+            // Exclude `.noteRef` cached titles from the board's FTS body so private linked note titles never leak through board searches.
+            body = (doc.nodes.filter { $0.kind != .noteRef }.map(\.plainText) + doc.edges.map(\.label)).filter { !$0.isEmpty }.joined(separator: "\n")
         }
         let attachmentText = try db.query("""
             SELECT a.filename, a.extracted_text FROM attachments a WHERE a.id IN (SELECT attachment_id FROM attachment_refs WHERE item_id = ?)
             """, [id]) { $0.string("filename") + "\n" + ($0.optString("extracted_text") ?? "") }.joined(separator: "\n")
-        try db.run("INSERT INTO search(item_id, title, body, tags, attachments) VALUES(?,?,?,?,?)",
-                   [id.uuidString, item.title, body.replacingOccurrences(of: "\u{2028}", with: " "), item.tags.joined(separator: " "), attachmentText])
+        try db.run("INSERT INTO search(rowid, item_id, title, body, tags, attachments) VALUES(?,?,?,?,?,?)",
+                   [rowid, id.uuidString, item.title, body.replacingOccurrences(of: "\u{2028}", with: " "), item.tags.joined(separator: " "), attachmentText])
     }
 
     /// Flushes lazily indexed boards (boards are re-indexed in batches, not on every drag).
@@ -378,8 +407,13 @@ extension Store {
             for id in dirty {
                 do {
                     try db.transaction {
-                        if item(id)?.kind == .board { try refreshDerived(boardID: id) }
-                        try reindex(id)
+                        if item(id)?.kind == .board {
+                            let doc = try boardDocument(id)
+                            try refreshDerived(boardID: id, preloaded: doc)
+                            try reindex(id, preloadedBoard: doc)
+                        } else {
+                            try reindex(id)
+                        }
                     }
                     updated.append(id)
                 } catch {
@@ -395,7 +429,15 @@ extension Store {
         let ids = try sync { try db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") } }
         for (i, chunk) in stride(from: 0, to: ids.count, by: 200).map({ Array(ids[$0..<min($0 + 200, ids.count)]) }).enumerated() {
             if isCancelled() { return }
-            try sync { try db.transaction { for id in chunk { try reindex(id) } } }
+            try sync {
+                try db.transaction {
+                    for id in chunk {
+                        // Also drop any legacy unaligned rowid entry during full rebuilds.
+                        try db.run("DELETE FROM search WHERE item_id = ?", [id.uuidString])
+                        try insertSearchEntry(id)
+                    }
+                }
+            }
             progress?(min(1, Double((i + 1) * 200) / Double(max(ids.count, 1))))
         }
         guard !isCancelled() else { return }
@@ -465,7 +507,8 @@ extension Store {
         }
         let hasText = expression != nil
         return searchSync { reader in
-            (try? reader.query(sql, params) { r -> SearchHit in
+            guard reader.isOpen else { return [] }
+            return (try? reader.query(sql, params) { r -> SearchHit in
                 let item = Self.item(r)
                 guard hasText else { return SearchHit(item: item, snippet: item.excerpt, matchedField: "") }
                 let mark = String(SearchHit.markStart)

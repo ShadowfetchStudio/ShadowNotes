@@ -65,6 +65,10 @@ public final class Database {
     private var cache: [String: OpaquePointer] = [:]
     private var transactionDepth = 0
     public let path: String
+    var onTransactionCommit: (() -> Void)?
+    var onTransactionRollback: (() -> Void)?
+    public var isInTransaction: Bool { transactionDepth > 0 }
+    public var isOpen: Bool { handle != nil }
 
     public init(path: String, readOnly: Bool = false) throws {
         self.path = path
@@ -174,10 +178,17 @@ public final class Database {
         try exec(transactionDepth == 0 ? "BEGIN IMMEDIATE" : "SAVEPOINT \(name)")
         let outermost = transactionDepth == 0
         transactionDepth += 1
-        defer { transactionDepth -= 1 }
+        var committed = false
+        defer {
+            transactionDepth -= 1
+            if outermost {
+                if committed { onTransactionCommit?() } else { onTransactionRollback?() }
+            }
+        }
         do {
             let result = try body()
             try exec(outermost ? "COMMIT" : "RELEASE \(name)")
+            committed = true
             return result
         } catch {
             try? exec(outermost ? "ROLLBACK" : "ROLLBACK TO \(name); RELEASE \(name)")

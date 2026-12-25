@@ -1,6 +1,6 @@
 # ShadowNotes
 
-A native, offline notebook for Apple silicon and Intel Macs targeting macOS 14 or later. Local evaluation build. See [test evidence](Docs/Verification.md) for release limits.
+A native, offline notebook for Apple silicon and Intel Macs targeting macOS 14 or later. See [candidate checks](Docs/Crucible.md) before distribution. Build 2 is withdrawn due to nested notebook permissions.
 
 ## First five minutes
 

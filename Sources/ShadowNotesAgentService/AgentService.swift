@@ -28,8 +28,9 @@ public final class AgentService: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var buckets: [UUID: (tokens: Double, at: Date)] = [:]
-    private var lastAuthFailureLogged = Date.distantPast
+    private var buckets: [UUID: (tokens: Double, at: TimeInterval)] = [:]
+    private var lastAuthFailureLogged: [String: TimeInterval] = [:]
+    private var lastClientFailureLogged: [String: TimeInterval] = [:]
 
     public init(store: Store, appVersion: String) {
         self.store = store
@@ -51,21 +52,25 @@ public final class AgentService: @unchecked Sendable {
         switch store.authenticate(token: request.token) {
         case .valid(let c): client = c
         case .invalid:
-            logAuthFailure(tool: request.tool)
+            logAuthFailure(tool: request.tool, code: "unauthorized", summary: "Rejected a request with an invalid token")
             return AgentResponse(id: request.id, error: AgentError(.unauthorized, "This connection's token is not valid. Create a new connection in ShadowNotes → Settings → Connected Agents."))
         case .revoked:
+            logAuthFailure(tool: request.tool, code: "revoked", summary: "Rejected a request with a revoked token")
             return AgentResponse(id: request.id, error: AgentError(.revoked, "Access for this connection was revoked in ShadowNotes."))
         case .expired:
+            logAuthFailure(tool: request.tool, code: "expired", summary: "Rejected a request with an expired token")
             return AgentResponse(id: request.id, error: AgentError(.expired, "This connection has expired. Renew it in ShadowNotes → Settings → Connected Agents."))
         }
         let toolName = AgentContract.Tool(rawValue: request.tool)?.rawValue ?? "unknown"
         func fail(_ error: AgentError) -> AgentResponse {
-            store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
-                                               summary: Self.failureSummary(error), succeeded: false, errorCode: error.code))
+            if shouldLogClientFailure(clientID: client.id, code: error.code) {
+                store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
+                                                   summary: Self.failureSummary(error), succeeded: false, errorCode: error.code))
+            }
             return AgentResponse(id: request.id, error: error)
         }
-        if client.isPaused { return fail(AgentError(.paused, "The user paused this connection in ShadowNotes.")) }
         guard takeToken(for: client.id) else { return fail(AgentError(.rateLimited, "Too many requests. Wait a few seconds and try again.")) }
+        if client.isPaused { return fail(AgentError(.paused, "The user paused this connection in ShadowNotes.")) }
         guard let tool = AgentContract.Tool(rawValue: request.tool) else { return fail(AgentError(.invalidArgument, "Unknown tool.")) }
         guard let needed = AgentPermission(rawValue: tool.requiredPermission), client.permission >= needed else {
             return fail(AgentError(.forbidden, "This connection has “\(client.permission.label)” access. “\(tool.rawValue)” needs “\(AgentPermission(rawValue: tool.requiredPermission)?.label ?? tool.requiredPermission)”. Only the user can change that, in ShadowNotes."))
@@ -79,7 +84,7 @@ public final class AgentService: @unchecked Sendable {
             let args = request.arguments?.objectValue ?? [:]
             if let raw = request.arguments, !raw.isNull, raw.objectValue == nil { throw AgentError(.invalidArgument, "`arguments` must be an object.") }
             let outcome = try dispatch(tool, args: args, client: client, idempotencyKey: request.idempotencyKey ?? args["idempotencyKey"]?.stringValue)
-            store.recordAgentSeen(client.id, handshake: tool == .status, clientInfo: clientInfo)
+            store.recordAgentSeen(client.id, handshake: tool == .status, query: tool == .listNotebooks || tool == .search, clientInfo: clientInfo)
             store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
                                                summary: outcome.summary, itemCount: outcome.items, byteCount: outcome.bytes))
             return AgentResponse(id: request.id, result: outcome.result)
@@ -98,9 +103,10 @@ public final class AgentService: @unchecked Sendable {
 
     private func takeToken(for id: UUID) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        let now = Date()
+        let now = ProcessInfo.processInfo.systemUptime
         var bucket = buckets[id] ?? (capacity, now)
-        bucket.tokens = min(capacity, bucket.tokens + now.timeIntervalSince(bucket.at) * refill)
+        let elapsed = max(0, now - bucket.at)
+        bucket.tokens = min(capacity, bucket.tokens + elapsed * refill)
         bucket.at = now
         defer { buckets[id] = bucket }
         guard bucket.tokens >= 1 else { return false }
@@ -108,14 +114,27 @@ public final class AgentService: @unchecked Sendable {
         return true
     }
 
-    private func logAuthFailure(tool: String) {
-        lock.lock()
-        let due = Date().timeIntervalSince(lastAuthFailureLogged) > 5
-        if due { lastAuthFailureLogged = Date() }
-        lock.unlock()
+    private func shouldLogClientFailure(clientID: UUID, code: String) -> Bool {
+        guard code == "rate_limited" || code == "paused" else { return true }
+        let key = "\(clientID.uuidString):\(code)"
+        let now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            if let last = lastClientFailureLogged[key], now - last < 5 { return false }
+            lastClientFailureLogged[key] = now
+            return true
+        }
+    }
+
+    private func logAuthFailure(tool: String, code: String, summary: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let due = lock.withLock { () -> Bool in
+            if let last = lastAuthFailureLogged[code], now - last <= 5 { return false }
+            lastAuthFailureLogged[code] = now
+            return true
+        }
         guard due else { return }
         store.recordActivity(AgentActivity(clientID: nil, clientName: "Unknown client", at: store.now(), tool: AgentContract.Tool(rawValue: tool)?.rawValue ?? "unknown",
-                                           summary: "Rejected a request with an invalid token", succeeded: false, errorCode: "unauthorized"))
+                                           summary: summary, succeeded: false, errorCode: code))
     }
 
     private static func failureSummary(_ e: AgentError) -> String {
@@ -136,6 +155,7 @@ public final class AgentService: @unchecked Sendable {
         case "not_found": return AgentError(.notFound, "Not found, or not shared with this connection.")
         case "revision_conflict": return AgentError(.revisionConflict, e.message)
         case "too_large": return AgentError(.tooLarge, e.message)
+        case "rate_limited": return AgentError(.rateLimited, e.message)
         case "invalid_argument", "invalid_state": return AgentError(.invalidArgument, e.message)
         case "disk_full": return AgentError(.unavailable, "The user's disk is full.")
         default: return AgentError(.internal, "ShadowNotes could not complete the request.")
@@ -248,6 +268,14 @@ public final class AgentService: @unchecked Sendable {
         return .object(o)
     }
 
+    private func blockPayloadBytes(_ block: ContentBlock) -> Int {
+        var total = block.plainText.utf8.count
+        total += block.url.utf8.count + block.linkTitle.utf8.count + block.linkSummary.utf8.count
+        total += block.caption.utf8.count + block.altText.utf8.count + block.language.utf8.count
+        for run in block.runs { total += (run.link?.utf8.count ?? 0) }
+        return total
+    }
+
     private func decodeBlocks(markdown: String?, blocks: JSONValue?, extractTitle: Bool = false) throws -> [ContentBlock] {
         var out: [ContentBlock] = []
         if let blocks, !blocks.isNull {
@@ -259,8 +287,10 @@ public final class AgentService: @unchecked Sendable {
             out = Markdown.parse(markdown, extractTitle: extractTitle).blocks
         }
         let clean = try Validation.sanitizeBlocks(out, regenerateIDs: true)
-        let size = clean.reduce(0) { $0 + $1.plainText.utf8.count }
+        let size = clean.reduce(0) { $0 + blockPayloadBytes($1) }
         guard size <= AgentContract.Limits.maxProposedNoteBytes else { throw AgentError(.tooLarge, "The proposed content is larger than 1 MB.") }
+        let encodedSize = (try? JSONEncoder().encode(clean).count) ?? Int.max
+        guard encodedSize <= AgentContract.Limits.maxProposedNoteBytes * 2 else { throw AgentError(.tooLarge, "The proposed content is larger than 1 MB.") }
         return clean
     }
 
@@ -439,14 +469,28 @@ public final class AgentService: @unchecked Sendable {
             let nodes = Array(doc.nodes.dropFirst(nodeOffset).prefix(limit)), edges = Array(doc.edges.dropFirst(edgeOffset).prefix(limit))
             var bytes = 0
             let nodeJSON = nodes.map { n -> JSONValue in
-                bytes += n.plainText.utf8.count
-                var o: [String: JSONValue] = ["id": .string(n.id.uuidString), "kind": .string(n.kind.rawValue), "text": .string(n.text),
+                let displayText: String
+                let allowedTarget: ItemSummary?
+                if n.kind == .noteRef {
+                    if let t = n.targetItemID, let target = store.item(t), scope.allows(target) {
+                        allowedTarget = target
+                        displayText = target.displayTitle
+                    } else {
+                        allowedTarget = nil
+                        displayText = "Private note"
+                    }
+                } else {
+                    allowedTarget = n.targetItemID.flatMap { store.item($0) }.flatMap { scope.allows($0) ? $0 : nil }
+                    displayText = n.text
+                }
+                bytes += displayText.utf8.count
+                var o: [String: JSONValue] = ["id": .string(n.id.uuidString), "kind": .string(n.kind.rawValue), "text": .string(displayText),
                                               "x": .number(n.x), "y": .number(n.y), "width": .number(n.width), "height": .number(n.height), "color": .string(n.color)]
                 if !n.url.isEmpty, !hiddenLink(n.url, scope: scope) { o["url"] = .string(n.url) }
                 if !n.checklist.isEmpty { o["checklist"] = .array(n.checklist.map { ["text": .string($0.text), "done": .bool($0.done)] }) }
                 if let a = n.attachmentID { o["attachmentId"] = .string(a.uuidString) }
                 // A note card only reveals its target when the target itself is shared.
-                if let t = n.targetItemID, let target = store.item(t), scope.allows(target) { o["noteId"] = .string(t.uuidString); o["noteTitle"] = .string(target.displayTitle) }
+                if let target = allowedTarget { o["noteId"] = .string(target.id.uuidString); o["noteTitle"] = .string(target.displayTitle) }
                 return .object(o)
             }
             let edgeJSON = edges.map { e -> JSONValue in
@@ -460,7 +504,6 @@ public final class AgentService: @unchecked Sendable {
             return Outcome(result: .object(o), summary: "Read 1 board (\(nodes.count) cards)", items: 1, bytes: bytes)
 
         case .proposeNote:
-            try checkQuota(client)
             let title = Validation.cleanTitle(try string(args, "title", max: 2_000) ?? "")
             let blocks = try decodeBlocks(markdown: try string(args, "markdown", max: AgentContract.Limits.maxProposedNoteBytes), blocks: args["blocks"])
             guard !title.isEmpty || !blocks.isEmpty else { throw AgentError(.invalidArgument, "A proposed note needs a title or some content.") }
@@ -468,11 +511,11 @@ public final class AgentService: @unchecked Sendable {
             let target = try destination(args, scope: scope)
             let payload = ProposalPayload(title: title, blocks: blocks, tags: tags, rationale: try string(args, "rationale", max: 1_000))
             let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .newNote, targetNotebookID: target,
-                                                      payload: payload, idempotencyKey: try idempotency(idempotencyKey)))
+                                                      payload: payload, idempotencyKey: try idempotency(idempotencyKey)),
+                                             maxPending: maxPendingProposals)
             return Outcome(result: proposalJSON(p), summary: "Suggested a new note", items: 1, bytes: blocks.reduce(0) { $0 + $1.plainText.utf8.count })
 
         case .proposeEdit:
-            try checkQuota(client)
             let item = try visible(try uuid(args, "noteId")!, kind: .note, scope: scope)
             guard let expected = args["expectedRevision"]?.intValue else { throw AgentError(.invalidArgument, "`expectedRevision` is required; use the revision from shadownotes_get_note.") }
             guard expected == item.revision else {
@@ -481,6 +524,9 @@ public final class AgentService: @unchecked Sendable {
             guard let rawOps = args["operations"]?.arrayValue, !rawOps.isEmpty else { throw AgentError(.invalidArgument, "`operations` needs at least one change.") }
             guard rawOps.count <= AgentContract.Limits.maxPatchOperations else { throw AgentError(.tooLarge, "At most \(AgentContract.Limits.maxPatchOperations) operations per suggestion.") }
             let existing = Set(try store.note(item.id).blocks.map(\.id))
+            var simulatedIDs = existing
+            var simulatedBlockCount = existing.count
+            var cumulativeBytes = 0
             var ops: [NotePatchOp] = []
             for raw in rawOps {
                 let o = raw.objectValue ?? [:]
@@ -488,24 +534,46 @@ public final class AgentService: @unchecked Sendable {
                 let blockID = try uuid(o, "blockId", required: false)
                 switch op {
                 case .replace, .delete:
-                    guard let blockID, existing.contains(blockID) else { throw AgentError(.invalidArgument, "`blockId` must name a block of this note.") }
+                    guard let blockID, simulatedIDs.contains(blockID) else { throw AgentError(.invalidArgument, "`blockId` must name a block of this note.") }
                 case .insertAfter:
-                    if let blockID, !existing.contains(blockID) { throw AgentError(.invalidArgument, "`blockId` must name a block of this note.") }
+                    if let blockID, !simulatedIDs.contains(blockID) { throw AgentError(.invalidArgument, "`blockId` must name a block of this note.") }
                 case .append, .setTitle: break
                 }
                 let blocks = try decodeBlocks(markdown: try string(o, "markdown", max: AgentContract.Limits.maxProposedNoteBytes), blocks: o["blocks"])
                 if (op == .append || op == .insertAfter || op == .replace) && blocks.isEmpty { throw AgentError(.invalidArgument, "`\(op.rawValue)` needs `blocks` or `markdown`.") }
                 let title = try string(o, "title", max: 2_000).map(Validation.cleanTitle)
                 if op == .setTitle && (title ?? "").isEmpty { throw AgentError(.invalidArgument, "`set_title` needs a `title`.") }
-                ops.append(NotePatchOp(op: op, blockID: blockID, blocks: op == .delete || op == .setTitle ? [] : blocks, title: op == .setTitle ? title : nil))
+                let opBlocks = op == .delete || op == .setTitle ? [] : blocks
+                cumulativeBytes += opBlocks.reduce(0) { $0 + blockPayloadBytes($1) } + (title?.utf8.count ?? 0)
+                guard cumulativeBytes <= AgentContract.Limits.maxProposedNoteBytes else {
+                    throw AgentError(.tooLarge, "The proposed edit is larger than 1 MB.")
+                }
+                switch op {
+                case .delete:
+                    if let blockID { simulatedIDs.remove(blockID) }
+                    simulatedBlockCount -= 1
+                case .replace:
+                    if let blockID { simulatedIDs.remove(blockID) }
+                    for b in opBlocks { simulatedIDs.insert(b.id) }
+                    simulatedBlockCount += opBlocks.count - 1
+                case .insertAfter, .append:
+                    for b in opBlocks { simulatedIDs.insert(b.id) }
+                    simulatedBlockCount += opBlocks.count
+                case .setTitle:
+                    break
+                }
+                guard simulatedBlockCount <= ShadowNotesCore.Limits.maxBlocksPerNote else {
+                    throw AgentError(.tooLarge, "This edit would exceed the maximum of \(ShadowNotesCore.Limits.maxBlocksPerNote) blocks per note.")
+                }
+                ops.append(NotePatchOp(op: op, blockID: blockID, blocks: opBlocks, title: op == .setTitle ? title : nil))
             }
             let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .editNote, targetItemID: item.id, baseRevision: expected,
                                                       payload: ProposalPayload(patch: ops, rationale: try string(args, "rationale", max: 1_000)),
-                                                      idempotencyKey: try idempotency(idempotencyKey)))
+                                                      idempotencyKey: try idempotency(idempotencyKey)),
+                                             maxPending: maxPendingProposals)
             return Outcome(result: proposalJSON(p), summary: "Suggested \(ops.count) change\(ops.count == 1 ? "" : "s") to a note", items: 1)
 
         case .proposeBoardChanges:
-            try checkQuota(client)
             let item = try visible(try uuid(args, "boardId")!, kind: .board, scope: scope)
             let doc = try store.board(item.id).document
             let existing = Set(doc.nodes.map(\.id))
@@ -513,6 +581,10 @@ public final class AgentService: @unchecked Sendable {
             guard !rawNodes.isEmpty || !rawEdges.isEmpty else { throw AgentError(.invalidArgument, "Give at least one node or edge.") }
             guard rawNodes.count <= AgentContract.Limits.maxProposedNodes, rawEdges.count <= AgentContract.Limits.maxProposedEdges else {
                 throw AgentError(.tooLarge, "At most \(AgentContract.Limits.maxProposedNodes) cards and \(AgentContract.Limits.maxProposedEdges) connections per suggestion.")
+            }
+            guard doc.nodes.count + rawNodes.count <= ShadowNotesCore.Limits.maxNodesPerBoard,
+                  doc.edges.count + rawEdges.count <= ShadowNotesCore.Limits.maxEdgesPerBoard else {
+                throw AgentError(.tooLarge, "This suggestion would exceed the board's card or connection limit.")
             }
             let allowedKinds: Set<NodeKind> = [.text, .sticky, .checklist, .link, .frame]
             var refs: [String: UUID] = [:]
@@ -555,11 +627,11 @@ public final class AgentService: @unchecked Sendable {
             if let a = anchor, !existing.contains(a) { anchor = nil }
             let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .boardChanges, targetItemID: item.id, baseRevision: item.revision,
                                                       payload: ProposalPayload(nodes: nodes, edges: edges, anchorNodeID: anchor, rationale: try string(args, "rationale", max: 1_000)),
-                                                      idempotencyKey: try idempotency(idempotencyKey)))
+                                                      idempotencyKey: try idempotency(idempotencyKey)),
+                                             maxPending: maxPendingProposals)
             return Outcome(result: proposalJSON(p), summary: "Suggested \(nodes.count) card\(nodes.count == 1 ? "" : "s") and \(edges.count) connection\(edges.count == 1 ? "" : "s")", items: nodes.count + edges.count)
 
         case .importAttachment:
-            try checkQuota(client)
             guard let rawName = args["filename"]?.stringValue, !rawName.isEmpty else { throw AgentError(.invalidArgument, "`filename` is required.") }
             guard let b64 = args["dataBase64"]?.stringValue else { throw AgentError(.invalidArgument, "`dataBase64` is required. Paths and URLs are not accepted.") }
             guard b64.utf8.count <= AgentContract.Limits.maxImportBytes / 3 * 4 + 8 else { throw AgentError(.tooLarge, "Files sent by agents can be at most 20 MB.") }
@@ -569,15 +641,17 @@ public final class AgentService: @unchecked Sendable {
             if let noteID = try uuid(args, "noteId", required: false) { targetNote = try visible(noteID, kind: .note, scope: scope).id }
             else { targetNotebook = try destination(args, scope: scope) }
             let key = try idempotency(idempotencyKey)
-            if let key, let existing = store.proposals(clientID: client.id).first(where: { $0.idempotencyKey == key }) {
+            if let key, let existing = store.proposal(clientID: client.id, idempotencyKey: key) {
                 return Outcome(result: proposalJSON(existing), summary: "Repeated a file suggestion", items: 1)
             }
+            try checkQuota(client)
             let name = Validation.sanitizeFilename(rawName)
             let attachment = try store.importData(data, filename: name, maxBytes: AgentContract.Limits.maxImportBytes)
             let payload = ProposalPayload(title: try string(args, "title", max: 2_000).map(Validation.cleanTitle), attachmentID: attachment.id, filename: name,
                                           rationale: try string(args, "rationale", max: 1_000))
             let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .attachment, targetNotebookID: targetNotebook,
-                                                      targetItemID: targetNote, payload: payload, idempotencyKey: key))
+                                                      targetItemID: targetNote, payload: payload, idempotencyKey: key),
+                                             maxPending: maxPendingProposals)
             return Outcome(result: proposalJSON(p), summary: "Sent 1 file for approval", items: 1, bytes: data.count)
 
         case .getProposalStatus:

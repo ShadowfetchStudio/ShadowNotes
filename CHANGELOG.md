@@ -1,5 +1,32 @@
 # Unreleased
 
+## Build 3 — Project Crucible Cycle 3 Hardening
+
+### Security & Data Integrity
+- Fixed Build 2 nested notebook permission inheritance (`Store+Agents.swift`): each notebook grant is independent and verified by `query_verified` (schema v3).
+- Replaced `zipinfo`/`ditto` backup extraction with a pure-Swift streaming ZIP32/ZIP64 reader/verifier (`Compression` + CRC32 + Central/Local header validation + `O_NOFOLLOW` `0600` writes) and enforced `0600` permissions on exported backup archives.
+- Fixed `importArchive` multi-block ID collisions, attachment UUID content-mismatch remapping, and `.replace` item-kind mismatch validation.
+- Redacted private `.noteRef` titles (`"Private note"`) in `shadownotes_get_board` and excluded internal `shadownotes://` URLs and `.noteRef` titles from FTS5 search bodies.
+- Hardened `AgentBridge` and `SocketClient`: removed process-wide `umask`, added deterministic self-pipe shutdown, strict `readLine` `maxBytes` and slowloris deadlines, strict HTTP request parsing (rejecting smuggling headers and returning `413` on oversized requests), and bounded concurrent HTTP workers.
+- Hardened `AgentService`: atomic idempotency-before-quota checks, `.conflict` on `.attachment` proposals targeting trashed notes, throttled audit-log failure writes, monotonic rate limiting, and cumulative `proposeEdit` limits.
+- Hardened `shadownotes-agent` (`O_NOFOLLOW` + `fstat` `--token-file`, `EPIPE`-safe I/O, bounded stdin, async MCP `announce`, Keychain token caching) and `AgentSetup` (writable-binary check, non-deadlocking version probe, in-place Keychain updates).
+- Eliminated Markdown O(N²) unclosed-delimiter DoS, nested-link worker-stack overflow, table-padding OOM bypass, and recursive `BoardLayout`/`BoardOutline` stack/coordinate overflows.
+- Hardened draft recovery against OS PID reuse (`proc_pidinfo` start time), preserved `.conflict` proposal attachments during GC, and ensured graceful shutdown of agent bridge and SQLite store on app termination.
+
+### Performance (Apple Silicon)
+- Aligned FTS5 `search.rowid` with `items.rowid` (schema v4) and wrapped batch trash/restore in transactions: autosave **13.2× faster** (0.31 ms median), trashing 100 notes **203× faster** (1.95 ms), restoring 100 notes **8.4× faster** (50.4 ms).
+- Scope-filtered `AppModel.storeChanged` and replaced global `attachmentGeneration` embed resets with targeted `attachmentRevisions`, eliminating UI reload storms and embed resets during background OCR.
+- Decoupled `BoardViewportState` from `BoardModel` with cached `outlineRows`, eliminating 120 Hz outline rebuilds and SwiftUI view-update warnings.
+- Switched launch integrity check to `quickIntegrityProblem()` (keeping full `integrityProblem()` in Settings).
+
+### Usability, Visual Craftsmanship & Accessibility
+- Achieved WCAG 2.1 AA contrast (≥ 4.5:1) across all Light/Dark surfaces and all 6 board card palettes, plus `Increase Contrast` support in `SettingsView.applyAppearance()`.
+- Added inline editable Board Title (`⇧⌘T` and `ItemMenu → Rename`), Trash read-only banner & interaction lock on Boards, `Format → Toggle Checklist Item` (`⇧⌘↩`), keyboard-accessible Grid cards, WCAG 2.1.2 Tab focus exit and edge accessibility elements on Board Canvas, and per-window attachment previews.
+- Fixed `TableEmbed` out-of-bounds row deletion, `CodeEmbed` Undo resurrection and flush on switch, mid-paragraph multi-block paste with single-step Undo, and async file/voice import persistence after switching notes.
+- Expanded automated test suite to 215 tests (215/215 passing under Debug, Thread Sanitizer, and Address Sanitizer) with zero Swift compiler warnings.
+
+## Earlier
+
 - Local notes, rich text, media, boards, search, backup and a scoped agent bridge.
 - Fast Vision recognition first, with an accurate retry on request errors. Fast mode may miss difficult text.
 - Search repair retains untouched entries on cancellation. New untagged notes skip a full index scan.

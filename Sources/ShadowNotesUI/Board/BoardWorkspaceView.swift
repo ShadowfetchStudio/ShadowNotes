@@ -29,6 +29,16 @@ private struct BoardWorkspaceContent: View {
                 VStack(spacing: 0) {
                     BoardToolbar(model: model)
                     Divider().overlay(Theme.separator)
+                    if model.isReadOnly {
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                            Text("This board is in the Trash. Restore it to edit.")
+                            Spacer()
+                            Button("Restore") { model.services.store.restoreItems([model.boardID]) }
+                        }
+                        .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
+                        .padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
+                    }
                     HStack(spacing: 0) {
                         if model.showOutline {
                             BoardOutlinePanel(model: model).frame(width: 230)
@@ -45,7 +55,7 @@ private struct BoardWorkspaceContent: View {
                   model.canvas?.window?.isKeyWindow == true else { return }
             model.run(command)
         }
-        .onDisappear { model.canvas?.endEditing(); model.flushViewport() }
+        .onDisappear { model.flush() }
     }
 
     private var canvas: some View {
@@ -63,7 +73,7 @@ private struct BoardWorkspaceContent: View {
                 .accessibilityElement(children: .combine)
             }
             if model.showMinimap && !model.document.nodes.isEmpty {
-                BoardMinimap(model: model)
+                BoardMinimap(model: model, viewportState: model.viewportState)
                     .frame(width: 180, height: 124)
                     .padding(14)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
@@ -76,14 +86,45 @@ private struct BoardWorkspaceContent: View {
 
 private struct BoardToolbar: View {
     @ObservedObject var model: BoardModel
+    @State private var titleDraft = ""
+    @FocusState private var titleFocused: Bool
 
     var body: some View {
         HStack(spacing: 4) {
-            tool(.addCard, "rectangle", "Card")
-            tool(.addSticky, "note", "Sticky")
-            tool(.addChecklist, "checklist", "Checklist")
-            tool(.addSection, "rectangle.dashed", "Section")
-            tool(.addLink, "link", "Link")
+            TextField("Untitled Board", text: $titleDraft)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5, weight: .semibold, design: .serif))
+                .foregroundStyle(Theme.ink)
+                .frame(minWidth: 72, maxWidth: 168)
+                .focused($titleFocused)
+                .disabled(model.isReadOnly)
+                .onAppear { titleDraft = model.item?.title ?? "" }
+                .onChange(of: model.item?.title) { _, new in
+                    let t = new ?? ""
+                    if !titleFocused, t != titleDraft { titleDraft = t }
+                }
+                .onChange(of: model.titleFocusRequest) { _, _ in titleFocused = true }
+                .onChange(of: titleFocused) { _, focused in if !focused { commitTitle() } }
+                .onSubmit { commitTitle(); model.canvas?.window?.makeFirstResponder(model.canvas) }
+                .onReceive(NotificationCenter.default.publisher(for: .flushEditors)) { _ in commitTitle() }
+                .accessibilityLabel("Board title")
+            separator
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    tool(.addCard, "rectangle", "Card")
+                    tool(.addSticky, "note", "Sticky")
+                    tool(.addChecklist, "checklist", "Checklist")
+                    tool(.addSection, "rectangle.dashed", "Section")
+                    tool(.addLink, "link", "Link")
+                }.fixedSize()
+                Menu {
+                    item(.addCard); item(.addSticky); item(.addChecklist); item(.addSection); item(.addLink)
+                } label: { Label("Add card", systemImage: "plus.square").labelStyle(.iconOnly) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .disabled(model.isReadOnly)
+                    .help("Add to board").accessibilityLabel("Add to board")
+            }
             separator
             tool(.connectSelected, "arrow.right", "Connect selected cards (⌘L)")
 
@@ -95,7 +136,7 @@ private struct BoardToolbar: View {
                 }
             } label: { Label("Card color", systemImage: "paintpalette").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .disabled(model.selection.isEmpty)
+                .disabled(model.isReadOnly || model.selection.isEmpty)
                 .help("Card color").accessibilityLabel("Card color")
 
             Menu {
@@ -105,16 +146,17 @@ private struct BoardToolbar: View {
                 Section("Order") { item(.bringToFront); item(.sendToBack) }
             } label: { Label("Arrange", systemImage: "square.grid.3x3.square").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                .disabled(model.isReadOnly)
                 .help("Arrange").accessibilityLabel("Arrange")
 
             Menu {
                 item(.noteFromSelection); item(.tasksFromSelection)
             } label: { Label("Create note from selection", systemImage: "doc.badge.plus").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .disabled(model.selection.isEmpty)
+                .disabled(model.isReadOnly || model.selection.isEmpty)
                 .help("Turn the selected cards into a note").accessibilityLabel("Create note from selection")
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
 
             toggle($model.showOutline, "sidebar.left", "Outline")
             toggle($model.showMinimap, "map", "Minimap")
@@ -125,20 +167,7 @@ private struct BoardToolbar: View {
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .help("Grid").accessibilityLabel("Grid options")
             separator
-            tool(.zoomOut, "minus", "Zoom out (⌘−)")
-            Menu {
-                item(.zoomToFit); item(.resetZoom)
-                Divider()
-                ForEach([25, 50, 100, 150, 200], id: \.self) { pct in
-                    Button("\(pct)%") { model.camera.setZoom(Double(pct) / 100, about: CGPoint(x: model.viewSize.width / 2, y: model.viewSize.height / 2)) }
-                }
-            } label: {
-                Text("\(Int((model.camera.zoom * 100).rounded()))%").font(.system(size: 12, weight: .medium)).monospacedDigit().frame(minWidth: 40)
-            }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("Zoom").accessibilityLabel("Zoom, \(Int((model.camera.zoom * 100).rounded())) percent")
-            tool(.zoomIn, "plus", "Zoom in (⌘+)")
-            tool(.zoomToFit, "arrow.up.left.and.arrow.down.right", "Zoom to fit (⌘1)")
+            BoardZoomControls(model: model, viewportState: model.viewportState)
             separator
             Menu {
                 item(.exportPNG); item(.exportPDF)
@@ -155,8 +184,12 @@ private struct BoardToolbar: View {
         .background(Theme.paper)
     }
 
+    private func commitTitle() {
+        model.rename(to: titleDraft)
+    }
+
     private var separator: some View {
-        Rectangle().fill(Theme.separator).frame(width: 1, height: 18).padding(.horizontal, 5)
+        Rectangle().fill(Theme.separator).frame(width: 1, height: 18).padding(.horizontal, 4)
     }
 
     private func tool(_ command: BoardCommand, _ symbol: String, _ help: String) -> some View {
@@ -184,13 +217,47 @@ private struct BoardToolbar: View {
     }
 }
 
+private struct BoardZoomControls: View {
+    let model: BoardModel
+    @ObservedObject var viewportState: BoardViewportState
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Button { model.run(.zoomOut) } label: {
+                Image(systemName: "minus").font(.system(size: 13, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .help("Zoom out (⌘−)").accessibilityLabel(BoardCommand.zoomOut.title)
+            Menu {
+                Button(BoardCommand.zoomToFit.title) { model.run(.zoomToFit) }
+                Button(BoardCommand.resetZoom.title) { model.run(.resetZoom) }
+                Divider()
+                ForEach([25, 50, 100, 150, 200], id: \.self) { pct in
+                    Button("\(pct)%") { model.camera.setZoom(Double(pct) / 100, about: CGPoint(x: viewportState.viewSize.width / 2, y: viewportState.viewSize.height / 2)) }
+                }
+            } label: {
+                Text("\(Int((viewportState.camera.zoom * 100).rounded()))%").font(.system(size: 12, weight: .medium)).monospacedDigit().frame(minWidth: 38)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .help("Zoom").accessibilityLabel("Zoom").accessibilityValue("\(Int((viewportState.camera.zoom * 100).rounded())) percent")
+            Button { model.run(.zoomIn) } label: {
+                Image(systemName: "plus").font(.system(size: 13, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .help("Zoom in (⌘+)").accessibilityLabel(BoardCommand.zoomIn.title)
+            Button { model.run(.zoomToFit) } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 13, weight: .medium)).frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .help("Zoom to fit (⌘1)").accessibilityLabel(BoardCommand.zoomToFit.title)
+        }
+    }
+}
+
 // MARK: - Outline
 
 private struct BoardOutlinePanel: View {
     @ObservedObject var model: BoardModel
 
     var body: some View {
-        let rows = BoardOutline.rows(for: model.document, itemTitle: { model.lookupItem($0)?.displayTitle })
+        let rows = model.outlineRows
         VStack(alignment: .leading, spacing: 0) {
             Text("OUTLINE").font(.system(size: 10.5, weight: .semibold)).kerning(0.8).foregroundStyle(Theme.tertiaryInk)
                 .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 6)
@@ -203,7 +270,9 @@ private struct BoardOutlinePanel: View {
                     LazyVStack(alignment: .leading, spacing: 1) {
                         ForEach(rows) { row in
                             Button {
-                                model.select([row.nodeID]); model.center(on: row.nodeID)
+                                model.select([row.nodeID])
+                                model.center(on: row.nodeID)
+                                model.canvas?.window?.makeFirstResponder(model.canvas)
                             } label: {
                                 HStack(spacing: 5) {
                                     if row.isReference { Image(systemName: "arrow.turn.down.right").font(.system(size: 9)).foregroundStyle(Theme.tertiaryInk) }
@@ -237,10 +306,11 @@ private struct BoardOutlinePanel: View {
 
 private struct BoardMinimap: View {
     @ObservedObject var model: BoardModel
+    @ObservedObject var viewportState: BoardViewportState
 
     /// Board area the minimap shows: all cards plus the current viewport.
     private var world: CGRect {
-        BoardGeometry.bounds(of: model.document.nodes).union(model.camera.visibleRect(viewSize: model.viewSize)).insetBy(dx: -40, dy: -40)
+        BoardGeometry.bounds(of: model.document.nodes).union(viewportState.camera.visibleRect(viewSize: viewportState.viewSize)).insetBy(dx: -40, dy: -40)
     }
 
     var body: some View {
@@ -258,7 +328,7 @@ private struct BoardMinimap: View {
                         ctx.fill(Path(r), with: .color(model.selection.contains(node.id) ? Theme.accent : Color(nsColor: Theme.cardStyle(node.color).stroke)))
                     }
                 }
-                let v = model.camera.visibleRect(viewSize: model.viewSize)
+                let v = viewportState.camera.visibleRect(viewSize: viewportState.viewSize)
                 let vr = CGRect(x: v.minX * scale + ox, y: v.minY * scale + oy, width: v.width * scale, height: v.height * scale)
                 ctx.fill(Path(vr), with: .color(Theme.accent.opacity(0.10)))
                 ctx.stroke(Path(vr), with: .color(Theme.accent), lineWidth: 1.2)
@@ -266,7 +336,7 @@ private struct BoardMinimap: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                 let p = CGPoint(x: (value.location.x - ox) / scale, y: (value.location.y - oy) / scale)
-                model.camera.center(on: p, viewSize: model.viewSize)
+                model.camera.center(on: p, viewSize: viewportState.viewSize)
             })
         }
         .background(Theme.paper.opacity(0.94))

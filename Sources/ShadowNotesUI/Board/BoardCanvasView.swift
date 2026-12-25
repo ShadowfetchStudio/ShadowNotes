@@ -14,8 +14,7 @@ struct BoardCanvasRepresentable: NSViewRepresentable {
     func updateNSView(_ view: BoardCanvasNSView, context: Context) { view.needsDisplay = true }
 
     static func dismantleNSView(_ view: BoardCanvasNSView, coordinator: ()) {
-        view.endEditing()
-        view.model.flushViewport()
+        view.model.flush()
     }
 }
 
@@ -143,12 +142,14 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         let result = hit(b)
         switch result {
         case .connect(let id):
+            guard !model.isReadOnly else { return }
             drag = .connect(from: id); pendingPoint = b; model.isInteracting = true
         case .resize(let id, let corner):
+            guard !model.isReadOnly else { return }
             if let node = model.node(id) { drag = .resize(original: node, corner: corner, moved: false); model.isInteracting = true }
         case .checkbox(let id, let index):
             model.select([id])
-            model.toggleChecklist(nodeID: id, index: index)
+            if !model.isReadOnly { model.toggleChecklist(nodeID: id, index: index) }
         case .node(let id):
             guard let node = model.node(id) else { return }
             if event.clickCount == 2 { model.select([id]); model.activate(node); return }
@@ -159,20 +160,28 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
                 return
             }
             if !model.selection.contains(id) { model.select([id]) } else { model.selectedEdges = [] }
+            guard !model.isReadOnly else { return }
             var ids = model.selection
             for n in model.selectedNodes where n.kind == .frame { ids.formUnion(BoardGeometry.contents(of: n, in: model.document.nodes)) }
             let originals = Dictionary(uniqueKeysWithValues: model.document.nodes.filter { ids.contains($0.id) }.map { ($0.id, $0) })
             drag = .move(originals: originals, start: b, primary: id, moved: false)
             model.isInteracting = true
         case .edge(let id):
-            if event.clickCount == 2 { model.select([], edges: [id]); beginEditing(edgeID: id); return }
+            if event.clickCount == 2 {
+                model.select([], edges: [id])
+                if !model.isReadOnly { beginEditing(edgeID: id) }
+                return
+            }
             if shift {
                 var s = model.selectedEdges
                 if s.contains(id) { s.remove(id) } else { s.insert(id) }
                 model.selectedEdges = s
             } else { model.select([], edges: [id]) }
         case .none:
-            if event.clickCount == 2 { model.addNode(.text, at: b); return }
+            if event.clickCount == 2 {
+                if !model.isReadOnly { model.addNode(.text, at: b) }
+                return
+            }
             if event.modifierFlags.contains(.option) { drag = .pan(last: v); NSCursor.closedHand.set(); return }
             if !shift { model.select([]) }
             drag = .band(start: b, base: shift ? model.selection : [])
@@ -293,9 +302,9 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         case 48: cycleSelection(backward: shift)
         case 36, 76:
             if model.selection.count == 1, let node = model.selectedNodes.first {
-                if Self.isTextEditable(node.kind) && !(node.kind == .link && !node.url.isEmpty && !command) { beginEditing(nodeID: node.id) } else { model.activate(node) }
-            } else if model.selectedEdges.count == 1, let id = model.selectedEdges.first { beginEditing(edgeID: id) }
-            else if model.selection.isEmpty && model.selectedEdges.isEmpty { model.addNode(.text) }
+                if !model.isReadOnly && Self.isTextEditable(node.kind) && !(node.kind == .link && !node.url.isEmpty && !command) { beginEditing(nodeID: node.id) } else { model.activate(node) }
+            } else if !model.isReadOnly, model.selectedEdges.count == 1, let id = model.selectedEdges.first { beginEditing(edgeID: id) }
+            else if !model.isReadOnly, model.selection.isEmpty && model.selectedEdges.isEmpty { model.addNode(.text) }
         case 53:
             if case .connect = drag { drag = .none; pendingPoint = nil; connectionTarget = nil; model.isInteracting = false; needsDisplay = true }
             else { model.select([]) }
@@ -323,10 +332,20 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
 
     private func cycleSelection(backward: Bool) {
         let ordered = model.document.nodes.sorted { ($0.y, $0.x) < ($1.y, $1.x) }
-        guard !ordered.isEmpty else { return }
+        guard !ordered.isEmpty else {
+            if backward { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
+            return
+        }
         var index = backward ? ordered.count - 1 : 0
         if let current = model.selection.first, model.selection.count == 1, let i = ordered.firstIndex(where: { $0.id == current }) {
-            index = (i + (backward ? ordered.count - 1 : 1)) % ordered.count
+            let next = i + (backward ? -1 : 1)
+            if next < 0 || next >= ordered.count {
+                // Exit the canvas at its boundary so keyboard focus is never trapped (WCAG 2.1.2).
+                model.select([])
+                if backward { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
+                return
+            }
+            index = next
         }
         let node = ordered[index]
         model.select([node.id])
@@ -359,7 +378,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         case "reveal": model.services.reveal(a)
         case "export": model.services.export(a)
         case "relink": model.services.relink(a)
-        case "preview": model.services.previewAttachmentID = id
+        case "preview": model.services.openPreview(id, from: window)
         default: break
         }
     }
@@ -368,14 +387,15 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         switch item.action {
         case #selector(undo(_:)):
             item.title = model.undoManager.canUndo ? model.undoManager.undoMenuItemTitle : "Undo"
-            return model.undoManager.canUndo
+            return !model.isReadOnly && model.undoManager.canUndo
         case #selector(redo(_:)):
             item.title = model.undoManager.canRedo ? model.undoManager.redoMenuItemTitle : "Redo"
-            return model.undoManager.canRedo
-        case #selector(copy(_:)), #selector(cut(_:)): return !model.selection.isEmpty
+            return !model.isReadOnly && model.undoManager.canRedo
+        case #selector(copy(_:)): return !model.selection.isEmpty
+        case #selector(cut(_:)): return !model.isReadOnly && !model.selection.isEmpty
         case #selector(delete(_:)): return model.isEnabled(.delete)
         case #selector(paste(_:)):
-            return NSPasteboard.general.availableType(from: [BoardPasteboard.nodes, .fileURL, .string, .png, .tiff]) != nil
+            return !model.isReadOnly && NSPasteboard.general.availableType(from: [BoardPasteboard.nodes, .fileURL, .string, .png, .tiff]) != nil
         case #selector(runMenuCommand(_:)):
             if let raw = item.representedObject as? String, let command = BoardCommand(rawValue: raw) { return model.isEnabled(command) }
             return true
@@ -474,9 +494,10 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
 
     // MARK: Drag and drop
 
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { model.isReadOnly ? [] : .copy }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { model.isReadOnly ? [] : .copy }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard !model.isReadOnly else { return false }
         let point = model.camera.toBoard(convert(sender.draggingLocation, from: nil))
         window?.makeFirstResponder(self)
         return model.insert(from: sender.draggingPasteboard, at: point)
@@ -489,7 +510,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     private static func isSingleLine(_ kind: NodeKind) -> Bool { [.frame, .image, .media, .file].contains(kind) }
 
     func beginEditing(nodeID: UUID) {
-        guard let node = model.node(nodeID), Self.isTextEditable(node.kind) else { return }
+        guard !model.isReadOnly, let node = model.node(nodeID), Self.isTextEditable(node.kind) else { return }
         endEditing()
         model.select([nodeID])
         editingNodeID = nodeID
@@ -501,7 +522,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     }
 
     func beginEditing(edgeID: UUID) {
-        guard let edge = model.edge(edgeID) else { return }
+        guard !model.isReadOnly, let edge = model.edge(edgeID) else { return }
         endEditing()
         editingEdgeID = edgeID
         installEditor(text: edge.label, fontSize: 11, weight: .medium, background: Theme.NS.card, textColor: Theme.NS.ink)
@@ -614,9 +635,11 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     override func accessibilityChildren() -> [Any]? {
         guard let window else { return [] }
         let camera = model.camera
-        let visible = BoardGeometry.visibleNodes(model.document.nodes, in: camera.visibleRect(viewSize: bounds.size), margin: 0)
+        let visibleRect = camera.visibleRect(viewSize: bounds.size)
+        let visible = BoardGeometry.visibleNodes(model.document.nodes, in: visibleRect, margin: 0)
             .sorted { ($0.y, $0.x) < ($1.y, $1.x) }.prefix(300)
-        return visible.map { node -> NSAccessibilityElement in
+        let byID = Dictionary(model.document.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var elements: [NSAccessibilityElement] = visible.map { node -> NSAccessibilityElement in
             let frame = window.convertToScreen(convert(camera.toView(node.rect), to: nil))
             let element = NSAccessibilityElement.element(withRole: .button, frame: frame, label: model.accessibilityLabel(for: node), parent: self) as! NSAccessibilityElement
             element.setAccessibilityRoleDescription(node.kind == .frame ? "section" : "card")
@@ -632,6 +655,34 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
             ])
             return element
         }
+        let offsets = BoardGeometry.parallelOffsets(for: model.document.edges)
+        var edgeCount = 0
+        for edge in model.document.edges {
+            guard edgeCount < 150, let a = byID[edge.from], let b = byID[edge.to] else { continue }
+            let path = BoardGeometry.edgePath(from: a.rect, to: b.rect, offset: offsets[edge.id] ?? 0)
+            guard path.bounds.intersects(visibleRect) else { continue }
+            edgeCount += 1
+            let viewRect = camera.toView(path.bounds).insetBy(dx: -6, dy: -6)
+            let frame = window.convertToScreen(convert(viewRect, to: nil))
+            let fromTitle = BoardOutline.title(of: a, itemTitle: { [weak self] in self?.model.lookupItem($0)?.displayTitle })
+            let toTitle = BoardOutline.title(of: b, itemTitle: { [weak self] in self?.model.lookupItem($0)?.displayTitle })
+            let relation = edge.label.isEmpty ? "" : ", labeled \(edge.label)"
+            let label = "Connection from \(fromTitle) to \(toTitle)\(relation)"
+            let element = NSAccessibilityElement.element(withRole: .button, frame: frame, label: label, parent: self) as! NSAccessibilityElement
+            element.setAccessibilityRoleDescription("connection")
+            element.setAccessibilitySelected(model.selectedEdges.contains(edge.id))
+            element.setAccessibilityIdentifier("board.edge.\(edge.id.uuidString)")
+            let edgeID = edge.id
+            element.setAccessibilityCustomActions([
+                NSAccessibilityCustomAction(name: "Select") { [weak self] in self?.model.select([], edges: [edgeID]); return true },
+                NSAccessibilityCustomAction(name: "Edit label") { [weak self] in
+                    guard let self, !self.model.isReadOnly else { return false }
+                    self.model.select([], edges: [edgeID]); self.beginEditing(edgeID: edgeID); return true
+                },
+            ])
+            elements.append(element)
+        }
+        return elements
     }
 
     override func accessibilitySelectedChildren() -> [Any]? {

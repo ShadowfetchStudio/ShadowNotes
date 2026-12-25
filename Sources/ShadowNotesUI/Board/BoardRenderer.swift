@@ -301,9 +301,9 @@ final class BoardRenderer {
         let inset = rect.insetBy(dx: 11, dy: 9)
         switch node.kind {
         case .text:
-            drawText(node, node.text.isEmpty ? "Empty card" : node.text, font: .systemFont(ofSize: 13), color: node.text.isEmpty ? Theme.NS.tertiaryInk : style.text, in: inset, ctx: ctx)
+            drawText(node, node.text.isEmpty ? "Empty card" : node.text, font: .systemFont(ofSize: 13), color: node.text.isEmpty ? style.secondaryText : style.text, in: inset, ctx: ctx)
         case .sticky:
-            drawText(node, node.text.isEmpty ? "Empty note" : node.text, font: .systemFont(ofSize: 14, weight: .medium), color: node.text.isEmpty ? Theme.NS.tertiaryInk : style.text, in: inset, ctx: ctx)
+            drawText(node, node.text.isEmpty ? "Empty note" : node.text, font: .systemFont(ofSize: 14, weight: .medium), color: node.text.isEmpty ? style.secondaryText : style.text, in: inset, ctx: ctx)
         case .frame:
             drawText(node, node.text.isEmpty ? "Section" : node.text, font: .systemFont(ofSize: 13, weight: .semibold), color: Theme.NS.secondaryInk,
                      in: CGRect(x: rect.minX + 14, y: rect.minY + 9, width: rect.width - 28, height: 18), ctx: ctx)
@@ -318,19 +318,19 @@ final class BoardRenderer {
                 if box.maxY > rect.maxY { break }
                 let boxPath = CGPath(roundedRect: box, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
                 if entry.done {
-                    ctx.setFillColor(Theme.NS.accent.cgColor); ctx.addPath(boxPath); ctx.fillPath()
-                    ctx.setStrokeColor(Theme.NS.paper.cgColor); ctx.setLineWidth(1.6); ctx.setLineCap(.round)
+                    ctx.setFillColor(style.accent.cgColor); ctx.addPath(boxPath); ctx.fillPath()
+                    ctx.setStrokeColor(style.fill.cgColor); ctx.setLineWidth(1.6); ctx.setLineCap(.round)
                     ctx.move(to: CGPoint(x: box.minX + 3.2, y: box.midY + 0.3)); ctx.addLine(to: CGPoint(x: box.minX + 6, y: box.maxY - 3.6)); ctx.addLine(to: CGPoint(x: box.maxX - 3, y: box.minY + 3.8)); ctx.strokePath()
                 } else {
-                    ctx.setStrokeColor(Theme.NS.tertiaryInk.cgColor); ctx.setLineWidth(1.2); ctx.addPath(boxPath); ctx.strokePath()
+                    ctx.setStrokeColor(style.secondaryText.cgColor); ctx.setLineWidth(1.2); ctx.addPath(boxPath); ctx.strokePath()
                 }
-                var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: entry.done ? Theme.NS.tertiaryInk : style.text, .paragraphStyle: Self.truncating]
+                var attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: entry.done ? style.secondaryText : style.text, .paragraphStyle: Self.truncating]
                 if entry.done { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
                 NSAttributedString(string: entry.text.isEmpty ? "New item" : entry.text, attributes: attrs)
                     .draw(with: CGRect(x: box.maxX + 8, y: box.minY - 2, width: rect.maxX - box.maxX - 18, height: 18), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
             }
             if node.checklist.isEmpty {
-                NSAttributedString(string: "Press Return to add items", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: Theme.NS.tertiaryInk])
+                NSAttributedString(string: "Press Return to add items", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: style.secondaryText])
                     .draw(at: CGPoint(x: inset.minX, y: y))
             }
         case .image, .media:
@@ -353,26 +353,26 @@ final class BoardRenderer {
                 let symbolName = attachment == nil ? "questionmark.square.dashed" : (isAudio ? "waveform" : (node.kind == .media ? "play.rectangle" : "photo"))
                 iconRow(symbol: symbolName, title: node.text.isEmpty ? (attachment?.filename ?? "Missing file") : node.text,
                         subtitle: attachment.map { a in [isAudio || node.kind == .media ? a.duration.map(ByteFormat.duration) : nil, ByteFormat.string(a.byteSize)].compactMap { $0 }.joined(separator: " · ") } ?? "This file is no longer available",
-                        in: inset, node: node, textColor: style.text)
+                        in: inset, style: style)
             }
         case .file:
             let attachment = node.attachmentID.flatMap(resources.attachment)
             let type = attachment.map { ($0.filename as NSString).pathExtension.uppercased() } ?? ""
             iconRow(symbol: attachment?.category == .pdf ? "doc.richtext" : "doc", title: node.text.isEmpty ? (attachment?.filename ?? "Missing file") : node.text,
                     subtitle: attachment.map { [type.isEmpty ? nil : type, ByteFormat.string($0.byteSize), $0.storage == .linked ? "Linked" : nil].compactMap { $0 }.joined(separator: " · ") } ?? "This file is no longer available",
-                    in: inset, node: node, textColor: style.text)
+                    in: inset, style: style)
         case .link:
             let host = URL(string: node.url)?.host ?? node.url
-            iconRow(symbol: "link", title: node.text.isEmpty ? (host.isEmpty ? "Link" : host) : node.text, subtitle: node.url.isEmpty ? "No address yet — press Return to add one" : node.url, in: inset, node: node, textColor: style.text)
+            iconRow(symbol: "link", title: node.text.isEmpty ? (host.isEmpty ? "Link" : host) : node.text, subtitle: node.url.isEmpty ? "No address yet — press Return to add one" : node.url, in: inset, style: style)
         case .noteRef:
             let target = node.targetItemID.flatMap(resources.item)
             if let target, target.trashedAt == nil {
                 // Accent spine marks a live link to a note or board.
                 ctx.setFillColor(Theme.NS.gold.cgColor)
                 ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: 4, height: rect.height))
-                iconRow(symbol: target.kind == .board ? "rectangle.on.rectangle.angled" : "doc.text", title: target.displayTitle, subtitle: target.excerpt, in: inset.insetBy(dx: 2, dy: 0), node: node, textColor: style.text, subtitleLines: true)
+                iconRow(symbol: target.kind == .board ? "rectangle.on.rectangle.angled" : "doc.text", title: target.displayTitle, subtitle: target.excerpt, in: inset.insetBy(dx: 2, dy: 0), style: style, subtitleLines: true)
             } else {
-                iconRow(symbol: "doc.badge.ellipsis", title: "Note unavailable", subtitle: node.text.isEmpty ? "The linked note was deleted or moved to the Trash." : "“\(node.text)” was deleted or moved to the Trash.", in: inset, node: node, textColor: Theme.NS.secondaryInk, subtitleLines: true)
+                iconRow(symbol: "doc.badge.ellipsis", title: "Note unavailable", subtitle: node.text.isEmpty ? "The linked note was deleted or moved to the Trash." : "“\(node.text)” was deleted or moved to the Trash.", in: inset, style: style, titleColor: style.secondaryText, subtitleLines: true)
             }
         }
     }
@@ -444,18 +444,18 @@ final class BoardRenderer {
         return image
     }
 
-    private func iconRow(symbol name: String, title: String, subtitle: String, in rect: CGRect, node: BoardNode, textColor: NSColor, subtitleLines: Bool = false) {
+    private func iconRow(symbol name: String, title: String, subtitle: String, in rect: CGRect, style: Theme.CardStyle, titleColor: NSColor? = nil, subtitleLines: Bool = false) {
         var textX = rect.minX
-        if let image = symbol(name, color: Theme.NS.accent, size: 15) {
+        if let image = symbol(name, color: style.accent, size: 15) {
             let s = image.size
             image.draw(in: CGRect(x: rect.minX, y: rect.minY + 1, width: s.width, height: s.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             textX += max(s.width, 18) + 7
         }
         let width = rect.maxX - textX
-        NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: textColor, .paragraphStyle: Self.truncating])
+        NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: titleColor ?? style.text, .paragraphStyle: Self.truncating])
             .draw(with: CGRect(x: textX, y: rect.minY, width: width, height: 18), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
         guard !subtitle.isEmpty, rect.height > 30 else { return }
-        NSAttributedString(string: subtitle, attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: Theme.NS.secondaryInk, .paragraphStyle: subtitleLines ? Self.wrapping : Self.truncating])
+        NSAttributedString(string: subtitle, attributes: [.font: NSFont.systemFont(ofSize: 11.5), .foregroundColor: style.secondaryText, .paragraphStyle: subtitleLines ? Self.wrapping : Self.truncating])
             .draw(with: CGRect(x: textX, y: rect.minY + 20, width: width, height: subtitleLines ? max(15, rect.height - 20) : 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
     }
 

@@ -123,19 +123,31 @@ extension Store {
             throw StorageError("file_missing", "“\(source.lastPathComponent)” could not be found.")
         }
         guard !isDir.boolValue else { throw StorageError("is_directory", "“\(source.lastPathComponent)” is a folder. Use Import Folder to add its files.") }
-        let attrs = try fm.attributesOfItem(atPath: resolved.path)
-        guard (attrs[.type] as? FileAttributeType) == .typeRegular else {
-            throw StorageError("unsupported_file", "“\(source.lastPathComponent)” is not a regular file and cannot be attached.")
-        }
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        guard size <= Self.maxImportBytes else { throw StorageError("too_large", "“\(source.lastPathComponent)” is larger than the 64 GB limit.") }
-        guard fm.isReadableFile(atPath: resolved.path) else {
-            throw StorageError("access_denied", "ShadowNotes does not have permission to read “\(source.lastPathComponent)”.")
-        }
-        let name = Validation.sanitizeFilename(filename ?? source.lastPathComponent)
-        guard let handle = try? FileHandle(forReadingFrom: resolved) else {
+        let fd = Darwin.open(resolved.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == EACCES || errno == EPERM {
+                throw StorageError("access_denied", "ShadowNotes does not have permission to read “\(source.lastPathComponent)”.")
+            }
             throw StorageError("access_denied", "ShadowNotes could not open “\(source.lastPathComponent)”.")
         }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            Darwin.close(fd)
+            throw StorageError("access_denied", "ShadowNotes could not read “\(source.lastPathComponent)”.")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw StorageError("unsupported_file", "“\(source.lastPathComponent)” is not a regular file and cannot be attached.")
+        }
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
+        let size = Int64(st.st_size)
+        guard size <= Self.maxImportBytes else {
+            Darwin.close(fd)
+            throw StorageError("too_large", "“\(source.lastPathComponent)” is larger than the 64 GB limit.")
+        }
+        let name = Validation.sanitizeFilename(filename ?? source.lastPathComponent)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         let header = (try? handle.read(upToCount: 4096)) ?? Data()
         let sniffed = ContentSniffer.sniff(header: header, filename: name)
@@ -155,7 +167,7 @@ extension Store {
             throw StorageError.diskFull
         }
         let staged = paths.staging.appendingPathComponent(UUID().uuidString + ".part")
-        fm.createFile(atPath: staged.path, contents: nil)
+        fm.createFile(atPath: staged.path, contents: nil, attributes: [.posixPermissions: 0o600])
         guard let out = try? FileHandle(forWritingTo: staged) else { throw StorageError("write_failed", "ShadowNotes could not write to its storage folder.") }
         var hasher = SHA256()
         var copied: Int64 = 0
@@ -165,9 +177,12 @@ extension Store {
                 if isCancelled() { throw StorageError("cancelled", "Import cancelled.") }
                 let chunk = try autoreleasepool { try handle.read(upToCount: 1 << 20) } ?? Data()
                 if chunk.isEmpty { break }
+                copied += Int64(chunk.count)
+                guard copied <= Self.maxImportBytes else {
+                    throw StorageError("too_large", "“\(name)” grew past the 64 GB limit while copying.")
+                }
                 hasher.update(data: chunk)
                 try out.write(contentsOf: chunk)
-                copied += Int64(chunk.count)
                 if size > 0 { progress?(min(1, Double(copied) / Double(size))) }
             }
             try out.synchronize()
@@ -184,14 +199,21 @@ extension Store {
         let a = Attachment(sha256: sha, filename: name, contentType: sniffed.type.identifier, category: sniffed.category, byteSize: copied, storage: .copied, createdAt: now())
         try sync {
             let dest = objectURL(sha: sha)
+            var createdObject = false
             if fm.fileExists(atPath: dest.path) {
                 try? fm.removeItem(at: staged)   // Identical content is stored once.
             } else {
                 try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.moveItem(at: staged, to: dest)
                 try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)   // Never executable.
+                createdObject = true
             }
-            try insertAttachment(a, bookmark: nil, originalPath: nil)
+            do {
+                try insertAttachment(a, bookmark: nil, originalPath: nil)
+            } catch {
+                if createdObject { try? fm.removeItem(at: dest) }
+                throw error
+            }
         }
         progress?(1)
         notify([.attachments])
@@ -207,15 +229,23 @@ extension Store {
         let a = Attachment(sha256: sha, filename: name, contentType: sniffed.type.identifier, category: sniffed.category, byteSize: Int64(data.count), storage: .copied, createdAt: now())
         try sync {
             let dest = objectURL(sha: sha)
+            var createdObject = false
             if !FileManager.default.fileExists(atPath: dest.path) {
                 try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
                 do { try data.write(to: dest, options: .atomic) } catch {
-                    if (error as NSError).code == NSFileWriteOutOfSpaceError { throw StorageError.diskFull }
+                    let ns = error as NSError
+                    if (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)) || ns.code == NSFileWriteOutOfSpaceError { throw StorageError.diskFull }
                     throw error
                 }
                 try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
+                createdObject = true
             }
-            try insertAttachment(a, bookmark: nil, originalPath: nil)
+            do {
+                try insertAttachment(a, bookmark: nil, originalPath: nil)
+            } catch {
+                if createdObject { try? FileManager.default.removeItem(at: dest) }
+                throw error
+            }
         }
         notify([.attachments])
         return a
@@ -258,15 +288,30 @@ extension Store {
     /// Points a linked attachment at a new file after the original went missing.
     public func relink(_ id: UUID, to url: URL) throws {
         let resolved = url.resolvingSymlinksInPath()
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir), !isDir.boolValue else {
-            throw StorageError("file_missing", "Choose a file to relink to.")
+        let fd = Darwin.open(resolved.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw StorageError("file_missing", "Choose a readable file to relink to.") }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            Darwin.close(fd)
+            throw StorageError("unsupported_file", "Choose a regular file to relink to.")
         }
-        let size = ((try? FileManager.default.attributesOfItem(atPath: resolved.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        let size = Int64(st.st_size)
+        guard size <= Self.maxImportBytes else {
+            Darwin.close(fd)
+            throw StorageError("too_large", "That file is larger than the 64 GB limit.")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let header = (try? handle.read(upToCount: 4096)) ?? Data()
+        try? handle.close()
         let bookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         try sync {
-            guard attachment(id)?.storage == .linked else { throw StorageError("invalid_state", "Only linked files can be relinked.") }
-            try db.run("UPDATE attachments SET bookmark = ?, original_path = ?, byte_size = ? WHERE id = ?", [bookmark, resolved.path, size, id])
+            guard let existing = attachment(id), existing.storage == .linked else { throw StorageError("invalid_state", "Only linked files can be relinked.") }
+            let sniffed = ContentSniffer.sniff(header: header, filename: existing.filename)
+            try db.run("""
+                UPDATE attachments SET bookmark = ?, original_path = ?, byte_size = ?, content_type = ?, category = ?,
+                    pixel_width = NULL, pixel_height = NULL, duration = NULL, extracted_text = NULL, text_status = 'none'
+                WHERE id = ?
+                """, [bookmark, resolved.path, size, sniffed.type.identifier, sniffed.category.rawValue, id])
         }
         notify([.attachments, .content], items: itemIDs(referencing: id))
     }
@@ -275,11 +320,20 @@ extension Store {
     public func convertLinkedToCopied(_ id: UUID) throws {
         guard let a = attachment(id), a.storage == .linked, let url = resolve(a).url else { throw StorageError("file_missing", "The original file is not available to copy.") }
         let copy = try importFile(at: url, mode: .copy, filename: a.filename)
-        try sync {
-            try db.transaction {
-                try db.run("UPDATE attachments SET sha256 = ?, storage = 'copied', byte_size = ?, bookmark = NULL, original_path = NULL WHERE id = ?", [copy.sha256, copy.byteSize, id])
-                try db.run("DELETE FROM attachments WHERE id = ?", [copy.id])
+        do {
+            try sync {
+                try db.transaction {
+                    try db.run("""
+                        UPDATE attachments SET sha256 = ?, storage = 'copied', byte_size = ?, content_type = ?, category = ?,
+                            bookmark = NULL, original_path = NULL, extracted_text = NULL, text_status = 'none'
+                        WHERE id = ?
+                        """, [copy.sha256, copy.byteSize, copy.contentType, copy.category.rawValue, id])
+                    try db.run("DELETE FROM attachments WHERE id = ?", [copy.id])
+                }
             }
+        } catch {
+            sync { try? db.run("DELETE FROM attachments WHERE id = ?", [copy.id]) }
+            throw error
         }
         notify([.attachments, .content], items: itemIDs(referencing: id))
     }
@@ -310,12 +364,21 @@ extension Store {
         }
     }
 
+    public func attachmentsNeedingTextCount() -> Int {
+        sync {
+            (try? db.scalarInt("""
+                SELECT COUNT(*) FROM attachments WHERE text_status = 'none' AND category IN ('image', 'pdf', 'text')
+                AND id IN (SELECT attachment_id FROM attachment_refs)
+                """)) ?? 0
+        }
+    }
+
     public func resetTextExtraction() {
         sync { try? db.run("UPDATE attachments SET text_status = 'none' WHERE text_status IN ('failed', 'unsupported', 'pending')") }
     }
 
-    /// Removes attachments nothing refers to any more. Items in the Trash and pending proposals still count as references,
-    /// and nothing younger than `retention` is touched, so undo and recovery keep working.
+    /// Removes attachments nothing refers to any more. Items in the Trash, pending/conflicted proposals, active drafts,
+    /// and saved revisions still count as references, and nothing younger than `retention` is touched.
     @discardableResult
     public func collectGarbage(retention: TimeInterval = 7 * 24 * 3600) -> Int64 {
         sync {
@@ -324,17 +387,16 @@ extension Store {
                 SELECT * FROM attachments WHERE created_at < ? AND id NOT IN (SELECT attachment_id FROM attachment_refs)
                 """, [cutoff]) { Self.attachment($0) }) ?? []
             guard !candidates.isEmpty else { return 0 }
-            // Drafts can hold the only reference before an autosave commits.
-            // If retention data is unreadable, postpone collection rather than guessing.
-            guard let pendingPayloads = try? db.query("""
-                SELECT payload FROM proposals WHERE status = 'pending'
-                UNION ALL SELECT value FROM meta WHERE key GLOB 'draft:*'
-                UNION ALL SELECT snapshot FROM revisions
-                """, [], { $0.string("payload") }) else { return 0 }
             var freed: Int64 = 0
             for a in candidates {
                 let key = a.id.uuidString
-                if pendingPayloads.contains(where: { $0.contains(key) }) { continue }
+                // Probe SQLite directly per candidate so huge revision histories are never loaded into Swift RAM at once.
+                guard let retained = try? db.scalarInt("""
+                    SELECT EXISTS(SELECT 1 FROM proposals WHERE status IN ('pending', 'conflict') AND instr(payload, ?) > 0)
+                        OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'draft:*' AND instr(value, ?) > 0)
+                        OR EXISTS(SELECT 1 FROM revisions WHERE instr(snapshot, ?) > 0)
+                    """, [key, key, key]) else { return freed }
+                if retained != 0 { continue }
                 try? db.run("DELETE FROM attachments WHERE id = ?", [a.id])
                 if let sha = a.sha256, ((try? db.scalarInt("SELECT COUNT(*) FROM attachments WHERE sha256 = ?", [sha])) ?? 1) == 0 {
                     try? FileManager.default.removeItem(at: objectURL(sha: sha))
@@ -361,9 +423,11 @@ extension Store {
         return usage
     }
 
-    /// Deletes rebuildable caches (thumbnails). Authoritative data is never stored there.
+    /// Deletes rebuildable caches (thumbnails and materialized preview copies). Authoritative data is never stored there.
     public func purgeCaches() {
         let fm = FileManager.default
-        for url in (try? fm.contentsOfDirectory(at: paths.thumbnails, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: url) }
+        for dir in [paths.thumbnails, paths.caches.appendingPathComponent("Open", isDirectory: true)] {
+            for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: url) }
+        }
     }
 }

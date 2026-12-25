@@ -10,7 +10,7 @@ The technical contract is in [CONNECTOR_SPEC.md](CONNECTOR_SPEC.md). Sample conf
 
 "Verified" below means a real handshake was performed on the development Mac on 2026-12-24 with the named
 version. Anything else is labelled as not verified. ShadowNotes shows a connection as **Connected** only after
-that client has actually completed a handshake with your copy of the app.
+that client has actually completed a handshake and listed notebooks or searched successfully with your copy of the app.
 
 | Client | Version checked | Status | What was actually done |
 |---|---|---|---|
@@ -32,7 +32,7 @@ app's configuration by itself. You paste the snippet where you want it.
    share. Nothing is shared by default.
 3. Copy the token or the ready-made snippet. The token is shown once. ShadowNotes keeps only a hash of it.
 4. Add the snippet to your client (sections below), then press **Test Connection** or ask the client to list
-   its tools. The row changes from *Setup needed* to *Connected* after the first real handshake.
+   its tools. The row changes from *Setup needed* to *Connected* after a status handshake followed by a successful notebook list or search. Tool discovery alone leaves Setup needed.
 
 Permission levels:
 
@@ -180,3 +180,7 @@ the tunnel has that connection's access. Do not bind the HTTP option to a LAN ad
 ## Attachment access
 
 Every grant includes indexed text in its scope. Raw downloads require Propose or higher and an additional **Allow downloads of copied files** switch. It defaults off, including for pre-upgrade clients. Linked originals are excluded from raw downloads. Save a permission change to apply it. Revocation prevents future requests and cannot recall data already received.
+
+## Build 3 permissions
+
+Select each notebook separately. Existing and future child notebooks stay private until selected. A separate item grant still shares that item. Raw copied file access requires explicit permission. Note text and extracted file text can be read under a read grant. A client may send that data off device. Revoke the client in Settings → Connected Agents to stop future access. Revoking cannot recall data already delivered. Rotate tokens after exposure and repeat status and a notebook list.

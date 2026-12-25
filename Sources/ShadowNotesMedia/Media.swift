@@ -82,6 +82,10 @@ public final class ThumbnailService: @unchecked Sendable {
     private let store: Store
     private let memory = NSCache<NSString, NSImage>()
     private let queue = DispatchQueue(label: "shadownotes.thumbnails", qos: .utility, attributes: .concurrent)
+    private let lock = NSLock()
+    private var inFlight: [String: [CheckedContinuation<NSImage?, Never>]] = [:]
+    private var generation: [UUID: UInt64] = [:]
+    private var cachedKeys: [UUID: Set<String>] = [:]
 
     public init(store: Store) {
         self.store = store
@@ -95,28 +99,74 @@ public final class ThumbnailService: @unchecked Sendable {
 
     public func cached(_ id: UUID, maxPixel: Int) -> NSImage? { memory.object(forKey: "\(id.uuidString)-\(maxPixel)" as NSString) }
 
+    /// Purges cached thumbnails for one attachment from both memory and disk (for example after relinking).
+    public func invalidate(_ attachmentID: UUID) {
+        let keys: Set<String> = lock.withLock {
+            generation[attachmentID, default: 0] &+= 1
+            return cachedKeys.removeValue(forKey: attachmentID) ?? []
+        }
+        for key in keys { memory.removeObject(forKey: key as NSString) }
+        let prefix = attachmentID.uuidString + "-"
+        if let files = try? FileManager.default.contentsOfDirectory(at: store.paths.thumbnails, includingPropertiesForKeys: nil) {
+            for url in files where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension.lowercased() == "jpg" {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     /// Returns a thumbnail no larger than `maxPixel` on its longest side, or nil when none can be made.
     public func thumbnail(for attachment: Attachment, maxPixel: Int = 640) async -> NSImage? {
         let key = "\(attachment.id.uuidString)-\(maxPixel)"
         if let hit = memory.object(forKey: key as NSString) { return hit }
         return await withCheckedContinuation { continuation in
+            let startGen: UInt64? = lock.withLock {
+                if let hit = memory.object(forKey: key as NSString) {
+                    continuation.resume(returning: hit)
+                    return nil
+                }
+                if var waiters = inFlight[key] {
+                    waiters.append(continuation)
+                    inFlight[key] = waiters
+                    return nil
+                }
+                inFlight[key] = [continuation]
+                return generation[attachment.id] ?? 0
+            }
+            guard let gen = startGen else { return }
             queue.async { [self] in
+                var resultImage: NSImage?
                 let disk = cacheURL(attachment.id, maxPixel)
                 if let image = NSImage(contentsOf: disk) {
-                    memory.setObject(image, forKey: key as NSString, cost: maxPixel * maxPixel * 4)
-                    continuation.resume(returning: image); return
+                    resultImage = image
+                } else if let url = store.resolve(attachment).url,
+                          let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
+                                               contentType: attachment.contentType, filename: attachment.filename) {
+                    let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                    resultImage = image
+                    let tmp = store.paths.thumbnails.appendingPathComponent(".\(key)-\(UUID().uuidString).tmp")
+                    var wrote = false
+                    if let dest = CGImageDestinationCreateWithURL(tmp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+                        wrote = CGImageDestinationFinalize(dest)
+                    }
+                    let stillFresh = lock.withLock { (generation[attachment.id] ?? 0) == gen }
+                    if wrote && stillFresh {
+                        if Darwin.rename(tmp.path, disk.path) != 0 {
+                            try? FileManager.default.removeItem(at: tmp)
+                        }
+                    } else {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
                 }
-                guard let url = store.resolve(attachment).url, let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
-                                                                                   contentType: attachment.contentType, filename: attachment.filename) else {
-                    continuation.resume(returning: nil); return
+                let waiters: [CheckedContinuation<NSImage?, Never>] = lock.withLock {
+                    if let img = resultImage, (generation[attachment.id] ?? 0) == gen {
+                        let cost = max(1, Int(img.size.width * img.size.height) * 4)
+                        memory.setObject(img, forKey: key as NSString, cost: cost)
+                        cachedKeys[attachment.id, default: []].insert(key)
+                    }
+                    return inFlight.removeValue(forKey: key) ?? []
                 }
-                let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                memory.setObject(image, forKey: key as NSString, cost: cg.width * cg.height * 4)
-                if let dest = CGImageDestinationCreateWithURL(disk as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
-                    CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
-                    CGImageDestinationFinalize(dest)
-                }
-                continuation.resume(returning: image)
+                for waiter in waiters { waiter.resume(returning: resultImage) }
             }
         }
     }
@@ -132,14 +182,21 @@ public final class ThumbnailService: @unchecked Sendable {
             let generator = AVAssetImageGenerator(asset: MediaAsset.make(url: url, contentType: contentType, filename: filename))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+            final class ResultBox: @unchecked Sendable {
+                let lock = NSLock()
+                var image: CGImage?
+            }
+            let box = ResultBox()
             let semaphore = DispatchSemaphore(value: 0)
-            var result: CGImage?
             generator.generateCGImageAsynchronously(for: CMTime(seconds: 0.5, preferredTimescale: 600)) { image, _, _ in
-                result = image
+                box.lock.withLock { box.image = image }
                 semaphore.signal()
             }
-            _ = semaphore.wait(timeout: .now() + 10)
-            return result
+            if semaphore.wait(timeout: .now() + 10) == .timedOut {
+                generator.cancelAllCGImageGeneration()
+                return nil
+            }
+            return box.lock.withLock { box.image }
         case .pdf:
             guard let page = PDFDocument(url: url)?.page(at: 0) else { return nil }
             let image = page.thumbnail(of: CGSize(width: maxPixel, height: maxPixel), for: .mediaBox)
@@ -149,7 +206,10 @@ public final class ThumbnailService: @unchecked Sendable {
         }
     }
 
-    public func purgeMemory() { memory.removeAllObjects() }
+    public func purgeMemory() {
+        lock.withLock { cachedKeys.removeAll() }
+        memory.removeAllObjects()
+    }
 }
 
 /// On-device text extraction: PDF text via PDFKit, image text via Apple Vision, plain text files directly.
@@ -203,7 +263,11 @@ public final class MediaIndexer: @unchecked Sendable {
     private let store: Store
     private var task: Task<Void, Never>?
     private let lock = NSLock()
-    public var onProgress: (@Sendable (Progress) -> Void)?
+    private var progressHandler: (@Sendable (Progress) -> Void)?
+    public var onProgress: (@Sendable (Progress) -> Void)? {
+        get { lock.withLock { progressHandler } }
+        set { lock.withLock { progressHandler = newValue } }
+    }
     /// When false, images are not OCR'd (the user can turn text recognition off in Settings → Privacy).
     private var ocrEnabled = true
     private var requested = false
@@ -224,7 +288,7 @@ public final class MediaIndexer: @unchecked Sendable {
 
     private func startLocked() {
         requested = false
-        task = Task.detached(priority: .utility) { [weak self] in
+        task = Task.detached(priority: .background) { [weak self] in
             await self?.run()
             self?.finish()
         }
@@ -245,8 +309,9 @@ public final class MediaIndexer: @unchecked Sendable {
             lock.unlock()
             return
         }
+        let handler = progressHandler
         lock.unlock()
-        onProgress?(Progress(remaining: 0, isRunning: false))
+        handler?(Progress(remaining: 0, isRunning: false))
     }
 
     private func run() async {
@@ -255,7 +320,7 @@ public final class MediaIndexer: @unchecked Sendable {
             if batch.isEmpty { return }
             for a in batch {
                 if Task.isCancelled { return }
-                onProgress?(Progress(remaining: store.attachmentsNeedingText(limit: 500).count, isRunning: true))
+                onProgress?(Progress(remaining: store.attachmentsNeedingTextCount(), isRunning: true))
                 guard let url = store.resolve(a).url else { store.setExtractedText(nil, status: .failed, for: a.id); continue }
                 if a.pixelWidth == nil, a.category == .image || a.category == .pdf {
                     let info = await MediaInspector.inspect(a, at: url)
@@ -266,6 +331,7 @@ public final class MediaIndexer: @unchecked Sendable {
                 if Task.isCancelled { return }
                 if a.category == .image && !recognizesTextInImages { continue }
                 store.setExtractedText(result.text, status: result.status, for: a.id)
+                await Task.yield()
             }
         }
     }

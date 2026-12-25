@@ -434,7 +434,19 @@ final class AgentServiceTests: AgentTestCase {
         XCTAssertTrue(capabilities.contains("shadownotes_propose_note")); XCTAssertFalse(capabilities.contains("shadownotes_propose_edit"))
         let text = status.jsonString
         for leak in ["Tide pools", "Anemones", "Secret", shared.id.uuidString, secret.id.uuidString, root.path] { XCTAssertFalse(text.contains(leak), "status leaked \(leak)") }
-        XCTAssertEqual(store.agentClient(client.id)?.connectionState(), .connected, "Connected only after a real handshake")
+        XCTAssertEqual(store.agentClient(client.id)?.connectionState(), .setupNeeded)
+        _ = ok(token, .listNotebooks)
+        XCTAssertEqual(store.agentClient(client.id)?.connectionState(), .connected)
+    }
+
+    func testNewChildRequiresSeparateConsent() throws {
+        let (_, token) = try makeClient(.propose)
+        let child = try store.createNotebook(name: "Unlisted", parentID: shared.id)
+        let note = try store.createNote(in: child.id, title: "canary")
+        XCTAssertFalse(ok(token, .listNotebooks).jsonString.contains("Unlisted"))
+        XCTAssertFalse(ok(token, .search, ["query": "canary", "notebookId": .string(shared.id.uuidString)]).jsonString.contains("canary"))
+        XCTAssertEqual(code(token, .getNote, ["id": .string(note.id.uuidString)]), "not_found")
+        XCTAssertEqual(code(token, .proposeNote, ["notebookId": .string(child.id.uuidString), "title": "test", "markdown": "text"]), "not_found")
     }
 
     func testContractHasExactlyTheThirteenToolsAndNoDangerousOnes() {
@@ -823,7 +835,7 @@ final class HelperProcessTests: AgentTestCase {
         // The handshake is real: the app now knows which client connected.
         let deadline = Date().addingTimeInterval(3)
         while store.agentClient(client.id)?.lastHandshakeAt == nil, Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
-        XCTAssertEqual(store.agentClient(client.id)?.connectionState(), .connected)
+        XCTAssertEqual(store.agentClient(client.id)?.connectionState(), .setupNeeded)
         XCTAssertTrue(store.agentClient(client.id)?.lastClientInfo?.contains("deterministic-test-client 9.9") ?? false)
 
         let tools = mcp.request("tools/list")?["result"]?["tools"]?.arrayValue ?? []

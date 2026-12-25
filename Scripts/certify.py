@@ -9,7 +9,8 @@ def run(*args):
 def check(app):
     run('codesign','--verify','--deep','--strict','--verbose=2',app)
     for binary in [app/'Contents/MacOS/ShadowNotes',app/'Contents/Helpers/shadownotes-agent']:
-        run('lipo','-verify_arch','x86_64','arm64',binary)
+        if set(subprocess.check_output(['lipo','-archs',binary],text=True).split()) != {'arm64','x86_64'}:
+            raise RuntimeError('Unexpected architecture set')
         details = subprocess.check_output(['codesign','-dvv',binary],stderr=subprocess.STDOUT,text=True)
         if not all(word in details for word in ['runtime','Timestamp=',f'TeamIdentifier={team}','Authority=Developer ID Application:']):
             raise RuntimeError('Unexpected signing metadata')

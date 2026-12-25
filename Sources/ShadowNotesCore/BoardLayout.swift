@@ -90,9 +90,11 @@ public enum BoardLayout {
         for root in candidates where !visited.contains(root) {
             var children: [UUID: [UUID]] = [:], order: [UUID] = [root]
             var queue = [root]
+            var head = 0
             visited.insert(root)
-            while !queue.isEmpty {
-                let current = queue.removeFirst()
+            while head < queue.count {
+                let current = queue[head]
+                head += 1
                 for next in adjacency[current] ?? [] where !visited.contains(next) {
                     visited.insert(next)
                     children[current, default: []].append(next)
@@ -104,37 +106,51 @@ public enum BoardLayout {
         return forest
     }
 
+    private static func clampCoordinates(_ nodes: inout [BoardNode]) {
+        let limit = Limits.boardCoordinateLimit - 100
+        let maxAbs = nodes.reduce(0.0) { max($0, abs($1.x), abs($1.y)) }
+        guard maxAbs > limit, maxAbs.isFinite else { return }
+        let scale = limit / maxAbs
+        for i in nodes.indices {
+            nodes[i].x = (nodes[i].x * scale).rounded()
+            nodes[i].y = (nodes[i].y * scale).rounded()
+        }
+    }
+
     static func radial(_ nodes: [BoardNode], edges: [BoardEdge], rootID: UUID?, center: (Double, Double)) -> [BoardNode] {
         var byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
         let forest = spanningForest(nodes: nodes, edges: edges, rootID: rootID)
         var offsetX = 0.0
         for tree in forest {
+            // Iterative post-order leaf count (BFS `order` is guaranteed parent-before-child).
             var leafCount: [UUID: Int] = [:]
-            func leaves(_ id: UUID) -> Int {
-                if let c = leafCount[id] { return c }
+            leafCount.reserveCapacity(tree.order.count)
+            for id in tree.order.reversed() {
                 let kids = tree.children[id] ?? []
-                let c = kids.isEmpty ? 1 : kids.reduce(0) { $0 + leaves($1) }
-                leafCount[id] = c
-                return c
+                leafCount[id] = kids.isEmpty ? 1 : kids.reduce(0) { $0 + (leafCount[$1] ?? 1) }
             }
-            _ = leaves(tree.root)
             var depthMax = 0
             var placed: [(UUID, Double, Double)] = []
-            func place(_ id: UUID, depth: Int, from a0: Double, to a1: Double) {
-                depthMax = max(depthMax, depth)
-                let angle = (a0 + a1) / 2
-                let radius = Double(depth) * 260
-                placed.append((id, depth == 0 ? 0 : cos(angle) * radius, depth == 0 ? 0 : sin(angle) * radius))
-                let kids = tree.children[id] ?? []
-                let total = Double(kids.reduce(0) { $0 + leaves($1) })
-                var cursor = a0
+            placed.reserveCapacity(tree.order.count)
+            var stack: [(id: UUID, depth: Int, a0: Double, a1: Double)] = [(tree.root, 0, -Double.pi / 2, 1.5 * Double.pi)]
+            while let item = stack.popLast() {
+                depthMax = max(depthMax, item.depth)
+                let angle = (item.a0 + item.a1) / 2
+                let radius = Double(item.depth) * 260
+                placed.append((item.id, item.depth == 0 ? 0 : cos(angle) * radius, item.depth == 0 ? 0 : sin(angle) * radius))
+                let kids = tree.children[item.id] ?? []
+                guard !kids.isEmpty else { continue }
+                let total = Double(kids.reduce(0) { $0 + (leafCount[$1] ?? 1) })
+                var cursor = item.a0
+                var pending: [(UUID, Int, Double, Double)] = []
+                pending.reserveCapacity(kids.count)
                 for kid in kids {
-                    let span = (a1 - a0) * Double(leaves(kid)) / max(total, 1)
-                    place(kid, depth: depth + 1, from: cursor, to: cursor + span)
+                    let span = (item.a1 - item.a0) * Double(leafCount[kid] ?? 1) / max(total, 1)
+                    pending.append((kid, item.depth + 1, cursor, cursor + span))
                     cursor += span
                 }
+                for child in pending.reversed() { stack.append(child) }
             }
-            place(tree.root, depth: 0, from: -Double.pi / 2, to: 1.5 * Double.pi)
             let extent = Double(depthMax) * 260 + 160
             let cx = center.0 + offsetX + (forest.count > 1 ? extent : 0)
             for (id, dx, dy) in placed {
@@ -144,7 +160,9 @@ public enum BoardLayout {
             }
             offsetX += forest.count > 1 ? extent * 2 + 80 : 0
         }
-        return nodes.compactMap { byID[$0.id] }
+        var result = nodes.compactMap { byID[$0.id] }
+        clampCoordinates(&result)
+        return result
     }
 
     static func flow(_ nodes: [BoardNode], edges: [BoardEdge], rootID: UUID?, center: (Double, Double)) -> [BoardNode] {
@@ -152,24 +170,33 @@ public enum BoardLayout {
         let forest = spanningForest(nodes: nodes, edges: edges, rootID: rootID)
         var cursorY = 0.0
         var placed: [(UUID, Double, Double)] = []
+        placed.reserveCapacity(nodes.count)
         let columnWidth = (nodes.map(\.width).max() ?? 200) + 90
         for tree in forest {
-            func place(_ id: UUID, depth: Int) -> Double {
-                let node = byID[id]!
-                let kids = tree.children[id] ?? []
+            // Iterative post-order traversal matching the original recursive vertical layout without risking stack overflow.
+            var centerY: [UUID: Double] = [:]
+            centerY.reserveCapacity(tree.order.count)
+            var stack: [(id: UUID, depth: Int, expanded: Bool)] = [(tree.root, 0, false)]
+            while let item = stack.popLast() {
+                guard let node = byID[item.id] else { continue }
+                let kids = tree.children[item.id] ?? []
                 if kids.isEmpty {
                     let y = cursorY
                     cursorY += node.height + 28
-                    placed.append((id, Double(depth) * columnWidth, y))
-                    return y + node.height / 2
+                    placed.append((item.id, Double(item.depth) * columnWidth, y))
+                    centerY[item.id] = y + node.height / 2
+                } else if !item.expanded {
+                    stack.append((item.id, item.depth, true))
+                    for kid in kids.reversed() { stack.append((kid, item.depth + 1, false)) }
+                } else {
+                    let firstCenter = centerY[kids.first!] ?? cursorY
+                    let lastCenter = centerY[kids.last!] ?? cursorY
+                    let mid = (firstCenter + lastCenter) / 2
+                    placed.append((item.id, Double(item.depth) * columnWidth, mid - node.height / 2))
+                    cursorY = max(cursorY, mid + node.height / 2 + 28)
+                    centerY[item.id] = mid
                 }
-                let centers = kids.map { place($0, depth: depth + 1) }
-                let mid = (centers.first! + centers.last!) / 2
-                placed.append((id, Double(depth) * columnWidth, mid - node.height / 2))
-                cursorY = max(cursorY, mid + node.height / 2 + 28)
-                return mid
             }
-            _ = place(tree.root, depth: 0)
             cursorY += 40
         }
         let minX = placed.map { $0.1 }.min() ?? 0, maxX = placed.map { $0.1 }.max() ?? 0
@@ -180,7 +207,9 @@ public enum BoardLayout {
             n.x = (x + shiftX).rounded(); n.y = (y + shiftY).rounded()
             byID[id] = n
         }
-        return nodes.compactMap { byID[$0.id] }
+        var result = nodes.compactMap { byID[$0.id] }
+        clampCoordinates(&result)
+        return result
     }
 
     // MARK: Alignment
@@ -264,23 +293,32 @@ public enum BoardOutline {
         var rows: [BoardOutlineRow] = []
         var visited = Set<UUID>()
         var usedEdges = Set<UUID>()
-        func visit(_ id: UUID, depth: Int, label: String, path: String) {
-            guard let node = byID[id] else { return }
-            let already = visited.contains(id)
-            rows.append(BoardOutlineRow(id: path, nodeID: id, depth: depth, title: title(of: node, itemTitle: itemTitle), edgeLabel: label, isReference: already))
-            guard !already else { return }
-            visited.insert(id)
-            for (edge, next) in outgoing[id] ?? [] where !usedEdges.contains(edge.id) {
-                usedEdges.insert(edge.id)
-                visit(next, depth: depth + 1, label: edge.label, path: path + "/" + edge.id.uuidString)
-            }
-        }
+        var sequence = 0
         let ordered = doc.nodes.sorted { a, b in
             let ia = incoming[a.id] ?? 0, ib = incoming[b.id] ?? 0
             if (ia == 0) != (ib == 0) { return ia == 0 }
             return (a.y, a.x) < (b.y, b.x)
         }
-        for node in ordered where !visited.contains(node.id) { visit(node.id, depth: 0, label: "", path: node.id.uuidString) }
+        // Iterative DFS with compact unique IDs so 20,000-node chains never stack-overflow or allocate quadratic path strings.
+        for root in ordered where !visited.contains(root.id) {
+            var stack: [(id: UUID, depth: Int, label: String, edgeID: UUID?)] = [(root.id, 0, "", nil)]
+            while let current = stack.popLast() {
+                guard let node = byID[current.id] else { continue }
+                let already = visited.contains(current.id)
+                sequence += 1
+                let rowID = current.edgeID.map { "\($0.uuidString):\(sequence)" } ?? "\(current.id.uuidString):\(sequence)"
+                rows.append(BoardOutlineRow(id: rowID, nodeID: current.id, depth: current.depth, title: title(of: node, itemTitle: itemTitle), edgeLabel: current.label, isReference: already))
+                guard !already else { continue }
+                visited.insert(current.id)
+                let nextEdges = outgoing[current.id] ?? []
+                var toPush: [(UUID, Int, String, UUID?)] = []
+                for (edge, next) in nextEdges where !usedEdges.contains(edge.id) {
+                    usedEdges.insert(edge.id)
+                    toPush.append((next, current.depth + 1, edge.label, edge.id))
+                }
+                for child in toPush.reversed() { stack.append(child) }
+            }
+        }
         return rows
     }
 
@@ -288,7 +326,7 @@ public enum BoardOutline {
         var lines = ["# " + (title.isEmpty ? "Untitled board" : title), ""]
         let byID = Dictionary(uniqueKeysWithValues: doc.nodes.map { ($0.id, $0) })
         for row in rows(for: doc, itemTitle: itemTitle) {
-            let pad = String(repeating: "    ", count: row.depth)
+            let pad = String(repeating: "    ", count: min(row.depth, 16))
             var line = pad + "- "
             if !row.edgeLabel.isEmpty { line += "*(\(row.edgeLabel))* " }
             line += row.isReference ? "↩︎ see “\(row.title)”" : row.title
