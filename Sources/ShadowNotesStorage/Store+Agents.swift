@@ -268,13 +268,16 @@ extension Store {
     /// A note that changed since the agent read it is never overwritten: the proposal becomes `.conflict` instead.
     @discardableResult
     public func acceptProposal(_ id: UUID, edited: ProposalPayload? = nil, selection: ProposalSelection = ProposalSelection()) throws -> Proposal {
-        try sync { () throws -> Proposal in
-            guard let p = proposal(id), p.status == .pending else { throw StorageError("invalid_state", "That suggestion was already handled.") }
-            let payload = edited ?? p.payload
-            var result = ProposalResult()
-            var partial = false
-            var conflict: String?
-            try db.transaction { () throws -> Void in
+        try sync { try self.acceptProposalLocked(id, edited: edited, selection: selection) }
+    }
+
+    private func acceptProposalLocked(_ id: UUID, edited: ProposalPayload?, selection: ProposalSelection) throws -> Proposal {
+        guard let p = proposal(id), p.status == .pending else { throw StorageError("invalid_state", "That suggestion was already handled.") }
+        let payload = edited ?? p.payload
+        var result = ProposalResult()
+        var partial = false
+        var conflict: String?
+        try db.transaction { () throws -> Void in
                 switch p.kind {
                 case .newNote:
                     let notebook = p.targetNotebookID.flatMap { notebook($0) }?.id
@@ -342,7 +345,6 @@ extension Store {
             }
             notify([.proposals, .items, .content], items: [result.createdItemID, p.targetItemID].compactMap { $0 }, source: "proposal")
             return proposal(id) ?? p
-        }
     }
 
     /// For an edit that hit a conflict: keeps the agent's work without touching the changed note by saving the patched result as a new note.
