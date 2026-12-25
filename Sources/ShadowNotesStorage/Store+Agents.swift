@@ -268,13 +268,13 @@ extension Store {
     /// A note that changed since the agent read it is never overwritten: the proposal becomes `.conflict` instead.
     @discardableResult
     public func acceptProposal(_ id: UUID, edited: ProposalPayload? = nil, selection: ProposalSelection = ProposalSelection()) throws -> Proposal {
-        try sync {
+        try sync { () throws -> Proposal in
             guard let p = proposal(id), p.status == .pending else { throw StorageError("invalid_state", "That suggestion was already handled.") }
             let payload = edited ?? p.payload
             var result = ProposalResult()
             var partial = false
             var conflict: String?
-            try db.transaction {
+            try db.transaction { () throws -> Void in
                 switch p.kind {
                 case .newNote:
                     let notebook = p.targetNotebookID.flatMap { notebook($0) }?.id
