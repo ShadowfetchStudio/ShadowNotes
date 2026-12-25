@@ -67,19 +67,33 @@ private struct MainWindowContent: View {
         run(command)
     }
 
+    private var windowTitle: String {
+        if let id = model.openID, let item = services.store.item(id) { return item.displayTitle }
+        return model.scopeTitle
+    }
+
     private var decorated: some View {
         NavigationSplitView(columnVisibility: $columns) {
             SidebarView(model: model)
-                .navigationSplitViewColumnWidth(min: 180, ideal: 214, max: 300)
+                .navigationSplitViewColumnWidth(min: 185, ideal: 220, max: 300)
         } content: {
             ItemListView(model: model)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 300, max: 440)
+                .navigationSplitViewColumnWidth(min: 250, ideal: 310, max: 440)
         } detail: {
             workspace
         }
-        .navigationTitle(model.scopeTitle)
+        .navigationTitle(windowTitle)
+        .navigationSubtitle(model.openID != nil ? model.scopeTitle : "")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    columns = (columns == .detailOnly ? .all : .detailOnly)
+                } label: {
+                    Label(columns == .detailOnly ? "Show Sidebar & List" : "Expand Note",
+                          systemImage: columns == .detailOnly ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .help(columns == .detailOnly ? "Show Sidebar & List (⌃⌘E)" : "Expand Note to Full Window (⌃⌘E)")
+                .disabled(model.openID == nil && columns != .detailOnly)
                 Button { model.newNote() } label: { Label("New Note", systemImage: "square.and.pencil") }
                     .help("New Note (⌘N)")
                 Button { model.showTemplateChooser = true } label: { Label("New Board", systemImage: "rectangle.3.group") }
@@ -87,7 +101,7 @@ private struct MainWindowContent: View {
                 AgentInboxButton { openWindow(id: "agent-inbox") }
             }
         }
-        .toolbarBackground(.hidden, for: .windowToolbar)
+        .calmAnimation(columns)
         .overlay(alignment: .top) { BannerView().padding(.top, 8) }
         .overlay(alignment: .bottomTrailing) {
             VStack(alignment: .trailing, spacing: 10) {
@@ -158,6 +172,7 @@ private struct MainWindowContent: View {
         case .openInNewWindow: if let id = model.openID { openWindow(value: id) }
         case .agentInbox: openWindow(id: "agent-inbox")
         case .showWelcome: showWelcome = true
+        case .toggleExpandNote: columns = (columns == .detailOnly ? .all : .detailOnly)
         }
     }
 }
@@ -196,7 +211,7 @@ struct IdentifiedID: Identifiable { let id: UUID }
 /// Commands routed from the menu bar to the key main window.
 public enum AppCommand: String {
     case newNote, newBoard, newNotebook, searchAll, importFiles, showShortcuts, listView, gridView
-    case toggleFavorite, togglePinned, moveToTrash, duplicate, openInNewWindow, agentInbox, showWelcome
+    case toggleFavorite, togglePinned, moveToTrash, duplicate, openInNewWindow, agentInbox, showWelcome, toggleExpandNote
     public func post() { NotificationCenter.default.post(name: .appCommand, object: nil, userInfo: ["command": rawValue]) }
 }
 
@@ -280,8 +295,6 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .scrollContentBackground(.hidden)
-        .background(Theme.sidebar)
         .accessibilityLabel("Sidebar")
     }
 
@@ -509,9 +522,9 @@ struct ItemListView: View {
             emptyState
         } else if model.viewMode == .grid {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 132, maximum: 200), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 152, maximum: 220), spacing: 12)], spacing: 12) {
                     ForEach(rows) { item in
-                        ItemCard(item: item, selected: model.selection.contains(item.id), action: { tapCard(item.id) })
+                        ItemCard(model: model, item: item, selected: model.selection.contains(item.id), action: { tapCard(item.id) })
                             .contextMenu { ItemMenu(model: model, ids: model.ids(for: item.id), openWindow: { openWindow(value: $0) }) }
                             .onDrag { dragProvider(item) }
                     }
@@ -526,7 +539,7 @@ struct ItemListView: View {
         } else {
             List(selection: $model.selection) {
                 ForEach(rows) { item in
-                    ItemRow(item: item, snippet: snippet(for: item.id), showNotebook: showsNotebook, notebookName: notebookName(item))
+                    ItemRow(model: model, item: item, snippet: snippet(for: item.id), showNotebook: showsNotebook, notebookName: notebookName(item))
                         .tag(item.id)
                         .listRowSeparatorTint(Theme.separator)
                         .onDrag { dragProvider(item) }
@@ -587,17 +600,32 @@ struct ItemListView: View {
 }
 
 struct ItemRow: View {
+    @ObservedObject var model: AppModel
     let item: ItemSummary
     let snippet: String?
     let showNotebook: Bool
     let notebookName: String
+    @State private var draftTitle = ""
+    @FocusState private var renameFocused: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     if item.kind == .board { Image(systemName: "rectangle.3.group").font(.system(size: 11)).foregroundStyle(Theme.accent).accessibilityLabel("Board") }
-                    Text(item.displayTitle).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    if model.renamingItem == item.id {
+                        TextField("Untitled", text: $draftTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 13, weight: .semibold))
+                            .focused($renameFocused)
+                            .onAppear { draftTitle = item.title; DispatchQueue.main.async { renameFocused = true } }
+                            .onSubmit { commitRename() }
+                            .onExitCommand { model.renamingItem = nil }
+                            .onChange(of: renameFocused) { _, focused in if !focused { commitRename() } }
+                            .accessibilityLabel("Rename \(item.displayTitle)")
+                    } else {
+                        Text(item.displayTitle).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    }
                     Spacer(minLength: 0)
                     if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(Theme.tertiaryInk).accessibilityLabel("Pinned") }
                     if item.isFavorite { Image(systemName: "star.fill").font(.system(size: 9)).foregroundStyle(Theme.gold).accessibilityLabel("Favorite") }
@@ -612,10 +640,16 @@ struct ItemRow: View {
                 }
                 .font(.system(size: 11)).foregroundStyle(Theme.tertiaryInk)
             }
-            if let id = item.thumbnailAttachmentID { AttachmentThumbnail(attachmentID: id, size: 44) }
+            if let id = item.thumbnailAttachmentID { AttachmentThumbnail(attachmentID: id, size: 52) }
         }
-        .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        .padding(.vertical, 5)
+        .accessibilityElement(children: model.renamingItem == item.id ? .contain : .combine)
+    }
+
+    private func commitRename() {
+        guard model.renamingItem == item.id else { return }
+        model.renameItem(item.id, to: draftTitle)
+        model.renamingItem = nil
     }
 
     static func dateText(_ date: Date) -> String {
@@ -645,36 +679,59 @@ struct ItemRow: View {
 }
 
 struct ItemCard: View {
+    @ObservedObject var model: AppModel
     let item: ItemSummary
     let selected: Bool
     let action: () -> Void
+    @State private var draftTitle = ""
+    @FocusState private var renameFocused: Bool
+
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 6) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(Theme.paper)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.paper)
                     if let id = item.thumbnailAttachmentID { AttachmentThumbnail(attachmentID: id, size: nil) }
-                    else if item.kind == .board { Image(systemName: "rectangle.3.group").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.gold) }
-                    else { Text(item.excerpt).font(.system(size: 10)).foregroundStyle(Theme.secondaryInk).padding(8).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading) }
+                    else if item.kind == .board { Image(systemName: "rectangle.3.group").font(.system(size: 28, weight: .light)).foregroundStyle(Theme.gold) }
+                    else { Text(item.excerpt).font(.system(size: 10.5)).foregroundStyle(Theme.secondaryInk).padding(9).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading) }
                 }
-                .frame(height: 92).clipShape(RoundedRectangle(cornerRadius: 6))
+                .frame(height: 112).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
                 HStack(spacing: 4) {
-                    Text(item.displayTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    if model.renamingItem == item.id {
+                        TextField("Untitled", text: $draftTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, weight: .semibold))
+                            .focused($renameFocused)
+                            .onAppear { draftTitle = item.title; DispatchQueue.main.async { renameFocused = true } }
+                            .onSubmit { commitRename() }
+                            .onExitCommand { model.renamingItem = nil }
+                            .onChange(of: renameFocused) { _, focused in if !focused { commitRename() } }
+                    } else {
+                        Text(item.displayTitle).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Theme.ink).lineLimit(1)
+                    }
                     Spacer(minLength: 0)
                     if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 8.5)).foregroundStyle(Theme.tertiaryInk).accessibilityLabel("Pinned") }
                     if item.isFavorite { Image(systemName: "star.fill").font(.system(size: 8.5)).foregroundStyle(Theme.gold).accessibilityLabel("Favorite") }
                 }
                 Text(ItemRow.dateText(item.modifiedAt)).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
             }
-            .padding(8)
-            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
-            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).strokeBorder(selected ? Theme.accent : Theme.separator, lineWidth: selected ? 2 : 1))
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).fill(Theme.card))
+            .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius, style: .continuous).strokeBorder(selected ? Theme.accent : Theme.separator, lineWidth: selected ? 2 : 0.75))
+            .shadow(color: .black.opacity(selected ? 0.10 : 0.04), radius: selected ? 8 : 3, y: 2)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: model.renamingItem == item.id ? .contain : .combine)
         .accessibilityLabel("\(item.kind == .board ? "Board" : "Note"): \(item.displayTitle), \(ItemRow.dateText(item.modifiedAt))\(item.isFavorite ? ", favorite" : "")\(item.isPinned ? ", pinned" : "")")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func commitRename() {
+        guard model.renamingItem == item.id else { return }
+        model.renameItem(item.id, to: draftTitle)
+        model.renamingItem = nil
     }
 }
 
@@ -683,20 +740,38 @@ struct AttachmentThumbnail: View {
     let attachmentID: UUID
     let size: CGFloat?
     @State private var image: NSImage?
+    @State private var isVideo = false
+    @State private var is4K = false
 
     var body: some View {
-        Group {
-            if let image { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }
-            else { Rectangle().fill(Theme.separator.opacity(0.5)) }
+        ZStack(alignment: .bottomTrailing) {
+            Group {
+                if let image { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }
+                else { Rectangle().fill(Theme.separator.opacity(0.45)) }
+            }
+            if isVideo {
+                HStack(spacing: 2) {
+                    Image(systemName: "play.fill").font(.system(size: 7))
+                    if is4K { Text("4K").font(.system(size: 7.5, weight: .bold)) }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4).padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: Capsule())
+                .padding(4)
+            }
         }
         .frame(width: size, height: size)
         .frame(maxWidth: size == nil ? .infinity : nil, maxHeight: size == nil ? .infinity : nil)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
+        .clipShape(RoundedRectangle(cornerRadius: size == nil ? 8 : 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: size == nil ? 8 : 7, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
         .accessibilityHidden(true)
         .task(id: attachmentID) {
-            if let cached = services.thumbnails.cached(attachmentID, maxPixel: 320) { image = cached; return }
-            guard let a = services.store.attachment(attachmentID) else { return }
-            image = await services.thumbnails.thumbnail(for: a, maxPixel: 320)
+            if let a = services.store.attachment(attachmentID) {
+                isVideo = a.category == .video
+                is4K = MediaInspector.resolutionBadge(width: a.pixelWidth, height: a.pixelHeight) == "4K"
+                if let cached = services.thumbnails.cached(attachmentID, maxPixel: 320) { image = cached; return }
+                image = await services.thumbnails.thumbnail(for: a, maxPixel: 320)
+            }
         }
     }
 }
@@ -713,13 +788,7 @@ struct ItemMenu: View {
         } else {
             if ids.count == 1, let id = ids.first {
                 Button("Open in New Window") { openWindow(id) }
-                Button("Rename") {
-                    model.selection = [id]
-                    let isBoard = model.store.item(id)?.kind == .board
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        if isBoard { BoardCommand.focusTitle.post() } else { EditorCommand.focusTitle.post() }
-                    }
-                }
+                Button("Rename") { model.renamingItem = id }
                 Button("Duplicate") { model.duplicate(id) }
                 Button("Copy Link") { model.copyLink(id) }
                 Divider()
@@ -882,7 +951,7 @@ struct TemplateChooser: View {
 struct ShortcutsView: View {
     @Environment(\.dismiss) private var dismiss
     static let groups: [(String, [(String, String)])] = [
-        ("Everywhere", [("⌘N", "New note"), ("⌥⌘N", "New board"), ("⇧⌘N", "New notebook"), ("⌃⌘N", "Quick capture"), ("⌥⌘F", "Search all notes"),
+        ("Everywhere", [("⌘N", "New note"), ("⌥⌘N", "New board"), ("⇧⌘N", "New notebook"), ("⌃⌘N", "Quick capture"), ("⌃⌘E", "Expand or collapse note"), ("⌥⌘F", "Search all notes"),
                         ("⌃⌘S", "Show or hide the sidebar"), ("⌘,", "Settings"), ("⇧⌘A", "Agent suggestions"), ("⌘/", "This list")]),
         ("Notes", [("⇧⌘T", "Edit the title (or ↑ from the first line)"), ("⌘F", "Find in this note"), ("⌘B  ⌘I  ⌘U", "Bold, italic, underline"), ("⇧⌘H", "Highlight"), ("⌘K", "Add link"),
                    ("⌥⌘1 – 3", "Headings"), ("⌥⌘0", "Plain text"), ("⇧⌘7  ⇧⌘8", "Numbered, bulleted list"), ("⇧⌘L", "Checklist"), ("⇧⌘↩", "Toggle checklist item"),

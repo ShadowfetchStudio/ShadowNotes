@@ -1,7 +1,9 @@
 import XCTest
 import AppKit
+import AVFoundation
 @testable import ShadowNotesCore
 @testable import ShadowNotesStorage
+@testable import ShadowNotesMedia
 @testable import ShadowNotesUI
 
 @MainActor
@@ -189,5 +191,97 @@ final class CrucibleUITests: XCTestCase {
         XCTAssertEqual(texts, ["Hello", "First", "Second", "World"])
         tv.undoManager?.undo()
         XCTAssertEqual(tv.currentBlocks().map(\.plainText), ["HelloWorld"])
+    }
+
+    func test4KMP4VideoImportInspectPosterAndPlayability() async throws {
+        // Synthesize a real 3840x2160 (4K) MP4 file using AVAssetWriter.
+        let mp4URL = root.appendingPathComponent("sample-4k.mp4")
+        let writer = try AVAssetWriter(outputURL: mp4URL, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 3840,
+            AVVideoHeightKey: 2160,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 3840,
+                kCVPixelBufferHeightKey as String: 2160,
+            ]
+        )
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 3840, 2160, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pixelBuffer)
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb) {
+            memset(base, 0x55, CVPixelBufferGetBytesPerRow(pb) * 2160)
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(adaptor.append(pb, withPresentationTime: .zero))
+        while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(adaptor.append(pb, withPresentationTime: CMTime(value: 1, timescale: 2)))
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+
+        let attachment = try store.importFile(at: mp4URL, mode: .copy)
+        XCTAssertEqual(attachment.category, .video)
+        let resolvedURL = try XCTUnwrap(store.resolve(attachment).url)
+        let info = await MediaInspector.inspect(attachment, at: resolvedURL)
+        XCTAssertTrue(info.isPlayable, "4K MP4 stored in content-addressed Objects must be playable")
+        XCTAssertEqual(info.pixelWidth, 3840)
+        XCTAssertEqual(info.pixelHeight, 2160)
+        XCTAssertEqual(MediaInspector.resolutionBadge(width: info.pixelWidth, height: info.pixelHeight), "4K")
+        XCTAssertEqual(MediaInspector.formatLabel(for: attachment), "MP4")
+        let poster = await services.thumbnails.thumbnail(for: attachment, maxPixel: 1920)
+        XCTAssertNotNil(poster, "4K MP4 must generate a crisp poster frame")
+    }
+
+    func testSVGAndProGraphicsAndHEVCVideoSniffing() async throws {
+        // HEVC brand in an .mp4 file must classify as .video, not .heic image.
+        let hevcMP4Header = Data([0x00, 0x00, 0x00, 0x18]) + Data("ftyphevc".utf8) + Data(repeating: 0, count: 16)
+        XCTAssertEqual(ContentSniffer.sniff(header: hevcMP4Header, filename: "clip-4k.mp4").category, .video)
+        XCTAssertEqual(ContentSniffer.sniff(header: hevcMP4Header, filename: "photo.heic").category, .image)
+
+        // PSD & SVG detection.
+        let psdHeader = Data("8BPS\0\u{1}".utf8) + Data(repeating: 0, count: 20)
+        XCTAssertEqual(ContentSniffer.sniff(header: psdHeader, filename: "mockup.psd").category, .image)
+
+        let svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="240" height="160" viewBox="0 0 240 160">
+          <rect width="240" height="160" rx="20" fill="#1E2026"/>
+          <circle cx="120" cy="80" r="46" fill="#E5BD76"/>
+        </svg>
+        """
+        let svgURL = root.appendingPathComponent("badge.svg")
+        try Data(svg.utf8).write(to: svgURL)
+        let svgAttachment = try store.importFile(at: svgURL, mode: .copy)
+        XCTAssertEqual(svgAttachment.category, .image)
+        XCTAssertEqual(MediaInspector.formatLabel(for: svgAttachment), "SVG")
+        let rendered = await services.thumbnails.thumbnail(for: svgAttachment, maxPixel: 480)
+        XCTAssertNotNil(rendered, "SVG vector graphic must render inline via Quick Look fallback")
+    }
+
+    func testNoteExpansionWidthAndInlineNoteRenaming() throws {
+        let tv = NoteTextView.make()
+        tv.frame = NSRect(x: 0, y: 0, width: 1500, height: 800)
+        tv.isExpandedWidth = false
+        let standardInset = tv.textContainerInset.width
+        tv.isExpandedWidth = true
+        let expandedInset = tv.textContainerInset.width
+        XCTAssertLessThan(expandedInset, standardInset, "expanded width must reduce side margins to widen the note canvas")
+
+        let note = try store.createNote(in: nil, title: "", blocks: [ContentBlock(.paragraph, "Body")])
+        let model = AppModel(services: services)
+        model.renameItem(note.id, to: "Q4 Architecture Review")
+        XCTAssertEqual(store.item(note.id)?.title, "Q4 Architecture Review")
+        XCTAssertEqual(model.displayedItems.first(where: { $0.id == note.id })?.title, "Q4 Architecture Review")
     }
 }

@@ -126,6 +126,17 @@ final class NoteLayoutManager: NSLayoutManager {
 public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerDelegate {
     public weak var host: NoteTextViewHost?
     public var scale: CGFloat = 1 { didSet { if scale != oldValue { restyleEverything() } } }
+    /// When true, expands the note column to fill wide windows for 4K video, graphics, and tables.
+    public var isExpandedWidth: Bool = false {
+        didSet {
+            guard isExpandedWidth != oldValue else { return }
+            updateInsets()
+            if let storage = textStorage, storage.length > 0 {
+                layoutManager?.invalidateLayout(forCharacterRange: NSRange(location: 0, length: storage.length), actualCharacterRange: nil)
+            }
+            scheduleOverlayLayout()
+        }
+    }
     /// Height reserved at the top for the title and metadata header.
     public var headerHeight: CGFloat = 0 { didSet { updateInsets() } }
     /// The title and metadata header; it scrolls with the text.
@@ -199,16 +210,20 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         scheduleOverlayLayout()
     }
 
+    private var columnLimit: CGFloat {
+        isExpandedWidth ? Theme.expandedTextColumnWidth : Theme.textColumnWidth
+    }
+
     private func updateInsets() {
-        let side = max(28, (bounds.width - Theme.textColumnWidth) / 2)
-        let inset = NSSize(width: side.rounded(), height: headerHeight + 14)
+        let side = max(32, (bounds.width - columnLimit) / 2)
+        let inset = NSSize(width: side.rounded(), height: headerHeight + 16)
         if textContainerInset != inset { textContainerInset = inset }
         placeHeader()
     }
 
     private var headerColumn: NSRect {
-        let side = max(28, (bounds.width - Theme.textColumnWidth) / 2).rounded() + 5
-        return NSRect(x: side, y: 18, width: max(120, bounds.width - side * 2), height: 0)
+        let side = max(32, (bounds.width - columnLimit) / 2).rounded() + 5
+        return NSRect(x: side, y: 20, width: max(120, bounds.width - side * 2), height: 0)
     }
 
     private func placeHeader() {

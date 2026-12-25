@@ -91,6 +91,7 @@ public final class AppModel: ObservableObject {
 
     @Published var showTemplateChooser = false
     @Published var renamingNotebook: UUID?
+    @Published var renamingItem: UUID?
     @Published var confirmDelete: [UUID]?
     @Published var confirmEmptyTrash = false
     @Published var confirmDeleteNotebook: Notebook?
@@ -319,7 +320,15 @@ public final class AppModel: ObservableObject {
             if currentScope == .favorites { store.setFavorite([note.id], true) }
             reloadAll()
             selection = [note.id]
-            focusEditorSoon()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { EditorCommand.focusTitle.post() }
+        } catch { services.report(error) }
+    }
+
+    public func renameItem(_ id: UUID, to rawTitle: String) {
+        let clean = Validation.cleanTitle(rawTitle)
+        do {
+            try store.renameItem(id, to: clean)
+            reloadAll()
         } catch { services.report(error) }
     }
 

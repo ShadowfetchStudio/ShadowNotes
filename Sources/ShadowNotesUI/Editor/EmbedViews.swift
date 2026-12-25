@@ -161,6 +161,65 @@ struct MissingFileView: View {
     }
 }
 
+// MARK: - Media Hover Bar & Badges
+
+private struct MediaHoverToolbar: View {
+    @ObservedObject var model: EmbedModel
+    let attachmentID: UUID
+    private var canEdit: Bool { model.textView?.isEditable ?? true }
+
+    private static let presets: [(String, Double)] = [("S", 0.4), ("M", 0.65), ("L", 0.85), ("Full", 1.0)]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            if canEdit {
+                ForEach(Self.presets, id: \.0) { label, value in
+                    let active = abs(model.block.widthFraction - value) < 0.08
+                    Button {
+                        model.update("Resize") { $0.widthFraction = value }
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? Theme.accent : Theme.ink)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Capsule().fill(active ? Theme.selection : .clear))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Set width to \(label)")
+                }
+                Divider().frame(height: 12).padding(.horizontal, 2)
+            }
+            Button {
+                model.services.openPreview(attachmentID, from: model.textView?.window)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .padding(.horizontal, 5).padding(.vertical, 3)
+            }
+            .buttonStyle(.plain)
+            .help("Open in full preview")
+            .accessibilityLabel("Open in full preview")
+        }
+        .padding(.horizontal, 6).padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
+    }
+}
+
+private struct MediaBadgePill: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(.black.opacity(0.62), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.5))
+    }
+}
+
 // MARK: - Image
 
 struct ImageEmbed: View {
@@ -168,24 +227,50 @@ struct ImageEmbed: View {
     @State private var image: NSImage?
     @State private var missing = false
     @State private var fileRev = 0
+    @State private var hovering = false
+
+    private var badgeText: String? {
+        guard let a = model.attachment else { return nil }
+        let res = MediaInspector.resolutionBadge(width: a.pixelWidth, height: a.pixelHeight)
+        let fmt = MediaInspector.formatLabel(for: a)
+        return [res, fmt].compactMap { $0 }.joined(separator: " · ")
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             GeometryReader { geo in
+                let targetWidth = geo.size.width * model.block.widthFraction
                 Group {
                     if missing { MissingFileView(model: model) }
                     else if let image {
-                        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                            .frame(width: geo.size.width * model.block.widthFraction, height: geo.size.height, alignment: .topLeading)
-                            .onTapGesture(count: 2) { if let id = model.block.attachmentID { model.services.openPreview(id, from: model.textView?.window) } }
-                            .onTapGesture { model.select() }
-                            .accessibilityLabel(model.block.altText.isEmpty ? (model.block.caption.isEmpty ? "Image" : model.block.caption) : model.block.altText)
-                            .accessibilityAddTraits(.isImage)
-                            .help("Double-click to zoom")
+                        ZStack {
+                            Image(nsImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+                                .shadow(color: .black.opacity(0.09), radius: 10, y: 3)
+                                .onTapGesture(count: 2) { if let id = model.block.attachmentID { model.services.openPreview(id, from: model.textView?.window) } }
+                                .onTapGesture { model.select() }
+                                .accessibilityLabel(model.block.altText.isEmpty ? (model.block.caption.isEmpty ? "Image" : model.block.caption) : model.block.altText)
+                                .accessibilityAddTraits(.isImage)
+                                .help("Double-click to expand")
+                        }
+                        .overlay(alignment: .topTrailing) {
+                            if hovering, let id = model.block.attachmentID {
+                                MediaHoverToolbar(model: model, attachmentID: id).padding(10)
+                            }
+                        }
+                        .overlay(alignment: .bottomLeading) {
+                            if hovering, let badgeText, !badgeText.isEmpty {
+                                MediaBadgePill(text: badgeText).padding(10).allowsHitTesting(false)
+                            }
+                        }
+                        .frame(width: targetWidth, height: geo.size.height, alignment: .topLeading)
+                        .onHover { hovering = $0 }
                     } else {
-                        RoundedRectangle(cornerRadius: 8).fill(Theme.codeBackground)
-                            .frame(width: geo.size.width * model.block.widthFraction)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.codeBackground)
+                            .frame(width: targetWidth)
                             .overlay(ProgressView().controlSize(.small))
                     }
                 }
@@ -203,7 +288,7 @@ struct ImageEmbed: View {
     private func load() async {
         guard let a = model.attachment, model.services.store.resolve(a).url != nil else { missing = true; image = nil; return }
         missing = false
-        if let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1600) { image = thumb } else { missing = true }
+        if let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 2400) { image = thumb } else { missing = true }
     }
 }
 
@@ -216,14 +301,22 @@ struct PlayerEmbed: View {
     @State private var poster: NSImage?
     @State private var state: LoadState = .idle
     @State private var fileRev = 0
+    @State private var hovering = false
     enum LoadState { case idle, unplayable, missing }
+
+    private var videoBadgeText: String? {
+        guard let a = model.attachment else { return nil }
+        let res = MediaInspector.resolutionBadge(width: a.pixelWidth, height: a.pixelHeight)
+        let fmt = MediaInspector.formatLabel(for: a)
+        return [res, fmt].compactMap { $0 }.joined(separator: " · ")
+    }
 
     var body: some View {
         let isVideo = model.block.kind == .video
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             GeometryReader { geo in
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(isVideo ? Color.black : Theme.codeBackground)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(isVideo ? Color.black : Theme.codeBackground)
                     switch state {
                     case .missing: MissingFileView(model: model)
                     case .unplayable:
@@ -236,35 +329,72 @@ struct PlayerEmbed: View {
                         }.foregroundStyle(isVideo ? Color.white : Theme.ink).padding(.horizontal, 14).padding(.vertical, isVideo ? 14 : 0)
                     case .idle:
                         if let player {
-                            PlayerViewRepresentable(player: player, isVideo: isVideo).clipShape(RoundedRectangle(cornerRadius: 8))
+                            PlayerViewRepresentable(player: player, isVideo: isVideo)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         } else {
-                            if let poster, isVideo { Image(nsImage: poster).resizable().aspectRatio(contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 8)) }
+                            if let poster, isVideo {
+                                Image(nsImage: poster).resizable().aspectRatio(contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
                             Button(action: start) {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "play.circle.fill").font(.system(size: isVideo ? 52 : 30)).symbolRenderingMode(.palette)
-                                        .foregroundStyle(isVideo ? Color.white : Theme.paper, isVideo ? Color.black.opacity(0.55) : Theme.accent)
-                                    if !isVideo, let a = model.attachment {
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(a.filename).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink).lineLimit(1)
-                                            Text([a.duration.map(ByteFormat.duration), ByteFormat.string(a.byteSize)].compactMap { $0 }.joined(separator: " · "))
-                                                .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
-                                        }
-                                        Spacer()
+                                if isVideo {
+                                    ZStack {
+                                        Circle()
+                                            .fill(.ultraThinMaterial)
+                                            .frame(width: 62, height: 62)
+                                            .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                                            .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+                                        Image(systemName: "play.fill")
+                                            .font(.system(size: 24, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .offset(x: 2)
                                     }
-                                }.padding(.horizontal, isVideo ? 0 : 14)
+                                } else {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "play.circle.fill").font(.system(size: 32)).symbolRenderingMode(.palette)
+                                            .foregroundStyle(Theme.paper, Theme.accent)
+                                        if let a = model.attachment {
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(a.filename).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink).lineLimit(1)
+                                                Text([a.duration.map(ByteFormat.duration), ByteFormat.string(a.byteSize)].compactMap { $0 }.joined(separator: " · "))
+                                                    .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
+                                            }
+                                            Spacer()
+                                        }
+                                    }.padding(.horizontal, 14)
+                                }
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Play \(model.attachment?.filename ?? (isVideo ? "video" : "audio"))")
                             .keyboardShortcut(.none)
-                            if isVideo, let d = model.attachment?.duration {
-                                Text(ByteFormat.duration(d)).font(.system(size: 11, weight: .medium).monospacedDigit()).foregroundStyle(.white)
-                                    .padding(.horizontal, 6).padding(.vertical, 2).background(Capsule().fill(.black.opacity(0.6)))
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(8)
+                            if isVideo {
+                                VStack {
+                                    Spacer()
+                                    HStack {
+                                        if let videoBadgeText, !videoBadgeText.isEmpty {
+                                            MediaBadgePill(text: videoBadgeText)
+                                        }
+                                        Spacer()
+                                        if let d = model.attachment?.duration {
+                                            MediaBadgePill(text: ByteFormat.duration(d))
+                                        }
+                                    }
+                                    .padding(10)
+                                }
+                                .allowsHitTesting(false)
                             }
                         }
                     }
                 }
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75).allowsHitTesting(false))
+                .shadow(color: .black.opacity(isVideo ? 0.14 : 0.05), radius: isVideo ? 10 : 4, y: 3)
+                .overlay(alignment: .topTrailing) {
+                    if isVideo, hovering, player == nil, let id = model.block.attachmentID {
+                        MediaHoverToolbar(model: model, attachmentID: id).padding(10)
+                    }
+                }
                 .frame(width: geo.size.width * (isVideo ? model.block.widthFraction : 1), height: geo.size.height, alignment: .topLeading)
+                .onHover { hovering = $0 }
             }
             CaptionRow(model: model)
         }
@@ -285,7 +415,7 @@ struct PlayerEmbed: View {
         let info = await MediaInspector.inspect(a, at: url)
         if !info.isPlayable { state = .unplayable; return }
         state = .idle
-        if a.category == .video { poster = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1280) }
+        if a.category == .video { poster = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1920) }
     }
 
     private func start() {

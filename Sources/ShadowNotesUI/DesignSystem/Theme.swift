@@ -113,9 +113,10 @@ public enum Theme {
         public static func mono(_ size: CGFloat = 13.5) -> NSFont { .monospacedSystemFont(ofSize: size, weight: .regular) }
     }
 
-    public static let titleFont = SwiftUI.Font.system(size: 30, weight: .semibold, design: .serif)
-    public static let cornerRadius: CGFloat = 10
-    public static let textColumnWidth: CGFloat = 720
+    public static let titleFont = SwiftUI.Font.system(size: 32, weight: .bold, design: .serif)
+    public static let cornerRadius: CGFloat = 12
+    public static let textColumnWidth: CGFloat = 760
+    public static let expandedTextColumnWidth: CGFloat = 1260
 }
 
 public extension View {

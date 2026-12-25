@@ -1,3 +1,11 @@
+# Unreleased
+
+### Graphics, 4K Video, Note Expansion & Native Apple Polish
+- **4K Video & Pro Graphics Right in Notes:** Fixed HEVC `.mp4`/`.mov` sniffing so 4K H.265/HEVC videos classify as `.video` (never `.heic`), added `.svg`, `.psd`, `.jxl`, and `.ico` graphic sniffing, added out-of-process `QuickLookThumbnailing` rendering fallback for vector/pro graphics (SVG/PSD/RAW), improved 4K video poster frame extraction (`1920px` HiDPI + `.zero` fallback), and added `MediaInspector.resolutionBadge` (`8K`/`4K`/`1440p`/`1080p`) and format labels.
+- **Rich Inline Media Experience:** Upgraded inline images (`2400px` HiDPI, 12pt continuous corners, subtle frame/shadow) and 4K video cards (frosted-glass play button, `4K · MP4` and duration pills, hardware-accelerated `AVPlayerView` inline playback) with an Apple-style `.ultraThinMaterial` hover toolbar (**S · M · L · Full** width presets + full-bleed Preview/Theater), plus a dedicated **Insert Graphics or 4K Video** picker in the editor bar.
+- **Expand Each Note & Effortless Naming:** Added one-click **Expand / Collapse Note** (`⌃⌘E` + toolbar button) to fill the entire window, **Expand Page Width** toggle (`760pt` ↔ `1260pt` wide canvas for 4K video & graphics), inline **Rename** directly in the note list & grid (`ItemMenu → Rename`), prominent `"Untitled Note"` title header focused first on `⌘N`, and live active note title + scope subtitle in the window bar.
+- **Native Apple macOS Look:** Enabled native translucent macOS sidebar vibrancy, richer `52×52` list and `112pt` gallery/grid thumbnails with `4K`/video play badges, and full WCAG 2.1 AA contrast compliance (218/218 tests passing, 0 Swift compiler warnings).
+
 # v1.0.0 (Build 3) — Project Crucible Cycle 3
 
 ### Distribution & Certification

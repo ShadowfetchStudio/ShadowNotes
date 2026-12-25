@@ -39,6 +39,9 @@ public enum ContentSniffer {
         if ascii(0, "GIF8") { return (.gif, .image) }
         if ascii(0, "BM"), ext == "bmp" { return (.bmp, .image) }
         if bytes(0, [0x49, 0x49, 0x2A, 0x00]) || bytes(0, [0x4D, 0x4D, 0x00, 0x2A]) { return (.tiff, .image) }
+        if ascii(0, "8BPS") { return (UTType("com.adobe.photoshop-image") ?? .image, .image) }
+        if bytes(0, [0xFF, 0x0A]) || (bytes(0, [0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20])) { return (UTType("public.jpeg-xl") ?? .image, .image) }
+        if bytes(0, [0x00, 0x00, 0x01, 0x00]), ext == "ico" { return (.ico, .image) }
         if ascii(0, "%PDF") { return (.pdf, .pdf) }
         if ascii(0, "RIFF") {
             if ascii(8, "WEBP") { return (.webP, .image) }
@@ -47,8 +50,10 @@ public enum ContentSniffer {
         }
         if ascii(4, "ftyp") {
             let brand = header.count >= 12 ? String(decoding: header[header.startIndex + 8..<header.startIndex + 12], as: UTF8.self).lowercased() : ""
-            if ["heic", "heix", "hevc", "mif1", "msf1", "heim", "heis"].contains(brand) { return (.heic, .image) }
+            let isVideoExt = ["mp4", "mov", "m4v", "3gp", "3g2"].contains(ext)
+            if !isVideoExt, ["heic", "heix", "hevc", "mif1", "msf1", "heim", "heis"].contains(brand) { return (.heic, .image) }
             if brand.hasPrefix("avif") { return (UTType("public.avif") ?? .image, .image) }
+            if brand.hasPrefix("jxl") { return (UTType("public.jpeg-xl") ?? .image, .image) }
             if brand.hasPrefix("m4a") || brand.hasPrefix("m4b") { return (.mpeg4Audio, .audio) }
             if brand.hasPrefix("qt") { return (.quickTimeMovie, .video) }
             if let t = byExtension, t.conforms(to: .audio) { return (t, .audio) }
@@ -68,6 +73,10 @@ public enum ContentSniffer {
         let sample = header.prefix(4096)
         let looksLikeText = !sample.isEmpty && !sample.contains(0) && (String(data: sample, encoding: .utf8) != nil || String(data: sample.dropLast(3), encoding: .utf8) != nil)
         if looksLikeText {
+            if ext == "svg", let text = String(data: sample, encoding: .utf8),
+               text.range(of: "<svg", options: .caseInsensitive) != nil {
+                return (.svg, .image)
+            }
             if let t = byExtension, t.conforms(to: .text) || t.conforms(to: .sourceCode) || t.conforms(to: .json) || t.conforms(to: .xml) { return (t, .text) }
             return (ext == "md" || ext == "markdown" ? (UTType("net.daringfireball.markdown") ?? .plainText) : .plainText, .text)
         }

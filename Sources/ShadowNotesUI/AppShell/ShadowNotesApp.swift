@@ -254,6 +254,8 @@ struct ShadowNotesCommands: Commands {
             Button("Search All Notes") { send(.searchAll) }.keyboardShortcut("f", modifiers: [.command, .option])
         }
         CommandGroup(after: .sidebar) {
+            Button("Expand / Collapse Note") { send(.toggleExpandNote) }.keyboardShortcut("e", modifiers: [.command, .control])
+            Divider()
             Button("as List") { send(.listView) }
             Button("as Grid") { send(.gridView) }
             Divider()

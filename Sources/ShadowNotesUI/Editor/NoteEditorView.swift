@@ -164,16 +164,24 @@ struct NoteHeaderView: View {
     @ObservedObject var model: NoteEditorModel
     @State private var newTag = ""
     @State private var addingTag = false
+    @State private var titleHover = false
     @FocusState private var tagFocused: Bool
     @FocusState private var titleFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Untitled", text: $model.title, axis: .vertical)
+            TextField("Untitled Note", text: $model.title, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(Theme.titleFont)
                 .foregroundStyle(Theme.ink)
                 .lineLimit(1...4)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .padding(.horizontal, -6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(titleFocused ? Theme.selection.opacity(0.35) : (titleHover ? Theme.separator.opacity(0.28) : .clear))
+                )
+                .onHover { titleHover = $0 }
                 .focused($titleFocused)
                 .onSubmit { model.focusBody() }
                 .onKeyPress(.tab) { model.focusBody(); return .handled }
@@ -292,6 +300,7 @@ private struct FormatBar: View {
     @State private var showInfo = false
     @State private var showSend = false
     @State private var showRecorder = false
+    @State private var expandedWidth = Preferences.expandedNoteWidth
 
     private var tv: NoteTextView { model.textView }
     private var currentKind: BlockKind { _ = model.selectionTick; return tv.paragraphInfo(at: tv.selectedRange().location).kind }
@@ -343,12 +352,14 @@ private struct FormatBar: View {
             sep
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 2) {
-                    BarButton(symbol: "paperclip", help: "Add files, images, audio, video or PDFs") { model.attachFiles() }
+                    BarButton(symbol: "photo.on.rectangle.angled", help: "Insert graphics or 4K video…") { model.attachMedia() }
+                    BarButton(symbol: "paperclip", help: "Add any files or folders (⇧⌘K)") { model.attachFiles() }
                     BarButton(symbol: "tablecells", help: "Insert table") { model.insertTable() }
                     BarButton(symbol: "curlybraces", help: "Insert code block") { model.insertCode() }
                     BarButton(symbol: "minus", help: "Insert divider") { model.insertDivider() }
                 }.fixedSize()
                 Menu {
+                    Button("Insert Graphics or 4K Video…") { model.attachMedia() }
                     Button("Add Files…") { model.attachFiles() }
                     Button("Insert Table") { model.insertTable() }
                     Button("Insert Code Block") { model.insertCode() }
@@ -364,6 +375,13 @@ private struct FormatBar: View {
 
             Spacer(minLength: 8)
             SaveStatusView(state: model.saveState).lineLimit(1).fixedSize()
+            BarButton(symbol: expandedWidth ? "arrow.right.and.line.vertical.and.arrow.left" : "arrow.left.and.line.vertical.and.arrow.right",
+                      help: expandedWidth ? "Standard page width" : "Expand page width for graphics and 4K video",
+                      active: expandedWidth) {
+                expandedWidth.toggle()
+                Preferences.expandedNoteWidth = expandedWidth
+                NotificationCenter.default.post(name: .noteWidthDidChange, object: nil)
+            }
             BarButton(symbol: "sparkles", help: "Send to an agent…") { model.flush(); showSend = true }
                 .sheet(isPresented: $showSend) {
                     SendToAgentSheet(title: model.title, itemID: model.noteID, kind: .note, content: { model.selectedPlainText() })
@@ -386,6 +404,9 @@ private struct FormatBar: View {
         .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
             guard model.item?.trashedAt == nil, note.userInfo?["command"] as? String == EditorCommand.link.rawValue, tv.window?.isKeyWindow == true else { return }
             linkText = tv.currentLink() ?? ""; showLink = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .noteWidthDidChange)) { _ in
+            expandedWidth = Preferences.expandedNoteWidth
         }
     }
 

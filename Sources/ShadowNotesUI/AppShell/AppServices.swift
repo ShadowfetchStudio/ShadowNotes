@@ -257,8 +257,8 @@ public final class AppServices: ObservableObject {
               values.isRegularFile == true, values.isSymbolicLink != true else { return false }
         let ext = url.pathExtension.lowercased()
         switch category {
-        case .image: return ["jpg","jpeg","png","heic","heif","gif","webp","tiff","tif","bmp","avif"].contains(ext)
-        case .video: return ["mov","mp4","m4v","webm","mkv"].contains(ext)
+        case .image: return ["jpg","jpeg","png","heic","heif","gif","webp","tiff","tif","bmp","avif","svg","psd","jxl","ico","dng"].contains(ext)
+        case .video: return ["mov","mp4","m4v","webm","mkv","ts","m2ts"].contains(ext)
         case .audio: return ["wav","mp3","m4a","flac","aiff","aif","ogg","caf"].contains(ext)
         case .pdf: return ext == "pdf"
         case .text: return ["txt","md","markdown","csv","tsv"].contains(ext)
@@ -368,5 +368,9 @@ public enum Preferences {
     public static var textScale: Double {
         get { let v = defaults.double(forKey: "textScale"); return v == 0 ? 1 : min(max(v, 0.8), 1.6) }
         set { defaults.set(newValue, forKey: "textScale") }
+    }
+    public static var expandedNoteWidth: Bool {
+        get { defaults.bool(forKey: "expandedNoteWidth") }
+        set { defaults.set(newValue, forKey: "expandedNoteWidth") }
     }
 }

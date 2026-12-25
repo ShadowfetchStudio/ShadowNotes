@@ -48,7 +48,10 @@ struct MediaPreviewView: View {
     }
 
     private func detail(_ a: Attachment) -> String {
-        var parts = [ByteFormat.string(a.byteSize)]
+        var parts: [String] = []
+        if let res = MediaInspector.resolutionBadge(width: a.pixelWidth, height: a.pixelHeight) { parts.append(res) }
+        parts.append(MediaInspector.formatLabel(for: a))
+        parts.append(ByteFormat.string(a.byteSize))
         if let w = a.pixelWidth, let h = a.pixelHeight { parts.append("\(w) × \(h)") }
         if let d = a.duration { parts.append(ByteFormat.duration(d)) }
         parts.append(a.storage == .linked ? "Linked to original" : "Stored in notebook")
@@ -59,7 +62,7 @@ struct MediaPreviewView: View {
         if let a = attachment, let url {
             switch a.category {
             case .image:
-                ZoomableImage(url: url, request: zoomRequest).accessibilityLabel("Image preview")
+                ZoomableImage(url: url, attachment: a, thumbnails: services.thumbnails, request: zoomRequest).accessibilityLabel("Image preview")
             case .pdf:
                 PreviewPDF(url: url)
             case .video, .audio:
@@ -103,6 +106,8 @@ struct ZoomRequest: Equatable {
 
 struct ZoomableImage: NSViewRepresentable {
     let url: URL
+    let attachment: Attachment
+    let thumbnails: ThumbnailService
     let request: ZoomRequest
 
     final class Coordinator {
@@ -133,16 +138,22 @@ struct ZoomableImage: NSViewRepresentable {
     private func load(_ url: URL, into scroll: NSScrollView, imageView: NSImageView, coordinator: Coordinator) {
         coordinator.loadedURL = url
         coordinator.loadTask?.cancel()
+        let attachment = self.attachment
+        let thumbnails = self.thumbnails
         coordinator.loadTask = Task.detached(priority: .userInitiated) {
-            let image = NSImage(contentsOf: url)
+            var image = NSImage(contentsOf: url)
+            if image == nil || image?.representations.isEmpty == true {
+                image = await thumbnails.thumbnail(for: attachment, maxPixel: 3840)
+            }
             if let image, let rep = image.representations.first, rep.pixelsWide > 0 {
                 image.size = NSSize(width: rep.pixelsWide, height: rep.pixelsHigh)
             }
             guard !Task.isCancelled else { return }
+            let finalImage = image
             await MainActor.run {
                 guard coordinator.loadedURL == url else { return }
-                imageView.image = image
-                imageView.frame = NSRect(origin: .zero, size: image?.size ?? .zero)
+                imageView.image = finalImage
+                imageView.frame = NSRect(origin: .zero, size: finalImage?.size ?? .zero)
                 coordinator.didFit = false
                 if scroll.contentSize.width > 10 {
                     coordinator.didFit = true

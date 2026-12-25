@@ -4,6 +4,7 @@ import AVFoundation
 import PDFKit
 import Vision
 import ImageIO
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 import ShadowNotesCore
 import ShadowNotesStorage
@@ -55,6 +56,8 @@ public enum MediaInspector {
                 var w = props[kCGImagePropertyPixelWidth] as? Int, h = props[kCGImagePropertyPixelHeight] as? Int
                 if let orientation = props[kCGImagePropertyOrientation] as? Int, orientation >= 5 { swap(&w, &h) }
                 info.pixelWidth = w; info.pixelHeight = h
+            } else if contentType == UTType.svg.identifier || (filename?.lowercased().hasSuffix(".svg") == true) {
+                info.isPlayable = true
             } else { info.isPlayable = false }
         case .video, .audio:
             let asset = MediaAsset.make(url: url, contentType: contentType, filename: filename)
@@ -74,6 +77,28 @@ public enum MediaInspector {
         default: break
         }
         return info
+    }
+
+    /// Short resolution badge for 4K/2K/HD media (e.g. "4K", "1080p", "720p"), or nil for smaller assets.
+    public static func resolutionBadge(width: Int?, height: Int?) -> String? {
+        guard let w = width, let h = height, w > 0, h > 0 else { return nil }
+        let longEdge = max(w, h), shortEdge = min(w, h)
+        if longEdge >= 7680 || shortEdge >= 4320 { return "8K" }
+        if longEdge >= 3840 || shortEdge >= 2160 { return "4K" }
+        if longEdge >= 2560 || shortEdge >= 1440 { return "1440p" }
+        if longEdge >= 1920 || shortEdge >= 1080 { return "1080p" }
+        if longEdge >= 1280 || shortEdge >= 720 { return "720p" }
+        return nil
+    }
+
+    /// Short uppercase format label (e.g. "MP4", "MOV", "HEIC", "SVG", "PNG").
+    public static func formatLabel(for attachment: Attachment) -> String {
+        let ext = (attachment.filename as NSString).pathExtension.uppercased()
+        if !ext.isEmpty, ext.count <= 5 { return ext }
+        if let ut = UTType(attachment.contentType), let preferred = ut.preferredFilenameExtension {
+            return preferred.uppercased()
+        }
+        return attachment.category.rawValue.uppercased()
     }
 }
 
@@ -174,29 +199,39 @@ public final class ThumbnailService: @unchecked Sendable {
     static func render(url: URL, category: MediaCategory, maxPixel: Int, contentType: String? = nil, filename: String? = nil) -> CGImage? {
         switch category {
         case .image:
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                                            kCGImageSourceThumbnailMaxPixelSize: maxPixel, kCGImageSourceShouldCacheImmediately: true]
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) {
+                let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                                kCGImageSourceThumbnailMaxPixelSize: maxPixel, kCGImageSourceShouldCacheImmediately: true]
+                if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return cg
+                }
+            }
+            // Out-of-process Quick Look fallback for vector/pro graphics (SVG, PSD, EPS, RAW).
+            return quickLookRender(url: url, maxPixel: maxPixel, filename: filename, contentType: contentType)
         case .video:
             let generator = AVAssetImageGenerator(asset: MediaAsset.make(url: url, contentType: contentType, filename: filename))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
-            final class ResultBox: @unchecked Sendable {
-                let lock = NSLock()
-                var image: CGImage?
+            generator.requestedTimeToleranceBefore = .positiveInfinity
+            generator.requestedTimeToleranceAfter = .positiveInfinity
+            func grab(at seconds: Double) -> CGImage? {
+                final class ResultBox: @unchecked Sendable {
+                    let lock = NSLock()
+                    var image: CGImage?
+                }
+                let box = ResultBox()
+                let semaphore = DispatchSemaphore(value: 0)
+                generator.generateCGImageAsynchronously(for: CMTime(seconds: seconds, preferredTimescale: 600)) { image, _, _ in
+                    box.lock.withLock { box.image = image }
+                    semaphore.signal()
+                }
+                if semaphore.wait(timeout: .now() + 10) == .timedOut {
+                    generator.cancelAllCGImageGeneration()
+                    return nil
+                }
+                return box.lock.withLock { box.image }
             }
-            let box = ResultBox()
-            let semaphore = DispatchSemaphore(value: 0)
-            generator.generateCGImageAsynchronously(for: CMTime(seconds: 0.5, preferredTimescale: 600)) { image, _, _ in
-                box.lock.withLock { box.image = image }
-                semaphore.signal()
-            }
-            if semaphore.wait(timeout: .now() + 10) == .timedOut {
-                generator.cancelAllCGImageGeneration()
-                return nil
-            }
-            return box.lock.withLock { box.image }
+            return grab(at: 0.5) ?? grab(at: 0.0)
         case .pdf:
             guard let page = PDFDocument(url: url)?.page(at: 0) else { return nil }
             let image = page.thumbnail(of: CGSize(width: maxPixel, height: maxPixel), for: .mediaBox)
@@ -204,6 +239,37 @@ public final class ThumbnailService: @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    private static func quickLookRender(url: URL, maxPixel: Int, filename: String?, contentType: String?) -> CGImage? {
+        // Content-addressed objects have no extension; link to a temp filename with the real extension so Quick Look identifies SVG/PSD/etc.
+        var targetURL = url
+        var tempURL: URL?
+        if url.pathExtension.isEmpty {
+            let ext = filename.map { ($0 as NSString).pathExtension }.flatMap { $0.isEmpty ? nil : $0 }
+                ?? contentType.flatMap { UTType($0)?.preferredFilenameExtension }
+            if let ext, !ext.isEmpty {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("sn-ql-\(UUID().uuidString).\(ext)")
+                if (try? FileManager.default.linkItem(at: url, to: tmp)) != nil || (try? FileManager.default.copyItem(at: url, to: tmp)) != nil {
+                    targetURL = tmp
+                    tempURL = tmp
+                }
+            }
+        }
+        defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
+        final class QLBox: @unchecked Sendable {
+            let lock = NSLock()
+            var image: CGImage?
+        }
+        let box = QLBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        let req = QLThumbnailGenerator.Request(fileAt: targetURL, size: CGSize(width: maxPixel, height: maxPixel), scale: 2, representationTypes: .thumbnail)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: req) { rep, _ in
+            box.lock.withLock { box.image = rep?.cgImage }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 8)
+        return box.lock.withLock { box.image }
     }
 
     public func purgeMemory() {

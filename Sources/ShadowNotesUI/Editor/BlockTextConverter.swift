@@ -44,8 +44,8 @@ public final class BlockAttachment: NSTextAttachment {
     public static func defaultHeight(for block: ContentBlock, width: CGFloat, aspect: CGFloat?) -> CGFloat {
         let w = width * CGFloat(block.widthFraction)
         switch block.kind {
-        case .image: return min(max(w * (aspect ?? 0.62), 80), 900) + 34
-        case .video: return min(max(w * (aspect ?? 0.5625), 120), 720) + 34
+        case .image: return min(max(w * (aspect ?? 0.62), 100), 960) + 36
+        case .video: return min(max(w * (aspect ?? 0.5625), 160), 760) + 36
         case .audio: return 92
         case .pdf: return 500
         case .file: return 68

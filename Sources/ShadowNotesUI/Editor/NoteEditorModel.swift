@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import ShadowNotesCore
 import ShadowNotesStorage
 import ShadowNotesMedia
@@ -48,6 +49,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         textView = NoteTextView.make()
         textView.host = self
         textView.scale = CGFloat(Preferences.textScale)
+        textView.isExpandedWidth = Preferences.expandedNoteWidth
         load()
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: Store.didChangeNotification, object: services.store, queue: .main) { [weak self] note in
@@ -68,6 +70,9 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         })
         observers.append(center.addObserver(forName: .textScaleDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.textView.scale = CGFloat(Preferences.textScale) }
+        })
+        observers.append(center.addObserver(forName: .noteWidthDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.textView.isExpandedWidth = Preferences.expandedNoteWidth }
         })
     }
 
@@ -290,6 +295,39 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         }
     }
 
+    public func attachMedia() {
+        guard item?.trashedAt == nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image, .movie, .mpeg4Movie, .quickTimeMovie, .svg, .pdf, .audio]
+        panel.message = "Choose graphics, 4K videos, photos, audio, or PDFs to embed in this note."
+        panel.prompt = "Insert"
+        let mode = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+        mode.addItems(withTitles: ["Copy into notebook (portable)", "Link to original (saves space)"])
+        mode.selectItem(at: Preferences.importMode == .copy ? 0 : 1)
+        let label = NSTextField(labelWithString: "When inserting:")
+        let stack = NSStackView(views: [label, mode])
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        panel.accessoryView = stack
+        panel.isAccessoryViewDisclosed = true
+        guard panel.runModal() == .OK else { return }
+        let chosen: ImportMode = mode.indexOfSelectedItem == 0 ? .copy : .link
+        let anchor = textView.selectedRange().location
+        let targetNoteID = noteID
+        let services = self.services
+        Task { @MainActor [weak self] in
+            let attachments = await services.importFiles(panel.urls, mode: chosen)
+            let blocks = attachments.map { ContentBlock(kind: $0.category.blockKind, attachmentID: $0.id) }
+            guard !blocks.isEmpty else { return }
+            if let self, !self.isUnmounted, self.textView.window != nil {
+                self.textView.insertBlocks(blocks, at: min(anchor, self.textView.textStorage?.length ?? 0), actionName: "Insert Media")
+            } else {
+                Self.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
+            }
+        }
+    }
+
     public func attachFiles() {
         guard item?.trashedAt == nil else { return }
         let panel = NSOpenPanel()
@@ -365,6 +403,7 @@ public extension Notification.Name {
     /// Posted before an operation that needs every open editor's pending edits on disk.
     static let flushEditors = Notification.Name("ShadowNotesFlushEditors")
     static let textScaleDidChange = Notification.Name("ShadowNotesTextScaleDidChange")
+    static let noteWidthDidChange = Notification.Name("ShadowNotesNoteWidthDidChange")
 }
 
 /// Records a voice memo to a temporary file. The microphone is requested only when the user starts recording.
