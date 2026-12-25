@@ -1,10 +1,15 @@
-# Unreleased
+# v1.1.0 (Build 4)
+
+### Broad Picture Format Support & Customizable Desktop Sprite Pet
+- **29+ Picture Formats:** Expanded `ContentSniffer`, `MediaInspector`, `ThumbnailService`, and external-open allowlists to support Camera RAW (`DNG`, `CR2`, `CR3`, `NEF`, `ARW`, `ORF`, `RW2`, `RAF`, `PEF`, `SRW`), pro/HDR/legacy formats (`JP2`/`J2K`, `EXR`, `HDR`, `TGA`, `ICNS`, `PPM`/`PGM`/`PBM`/`PNM`, `EPS`, `PSD`, `SVG`, `JXL`, `AVIF`, `HEIC`/`HEIF`, `WebP`, `ICO`), and standard formats (`PNG`, `JPEG`, `GIF`, `TIFF`, `BMP`), while preserving Mach-O/executable spoofing rejection.
+- **Customizable Desktop Sprite Pet:** Added a native floating pixel-art companion (`DesktopPetController` + `PetSpriteRenderer`) that walks along the bottom of the screen above the Dock and opens ShadowNotes when clicked. Includes 5 species (*Shadow Cat, Ember Fox, Night Owl, Pocket Dragon, Bit Bot*), 6 color palettes, 3 sizes, 3 walk speeds, custom pet naming, horizontal drag repositioning, right-click quick actions, Reduce Motion accessibility support, and a live-preview **Settings → Desktop Pet** tab.
+- **Stress Testing:** Expanded automated suite to 223 tests (all passing, 0 Swift warnings), including 120 concurrent multi-format & malformed image imports/renders, 960 sprite frames, 2,100 movement/multi-monitor bounds ticks, 100 rapid click-to-open bursts, and 5,000-note crash-recovery/disk-full stress testing.
 
 ### Graphics, 4K Video, Note Expansion & Native Apple Polish
 - **4K Video & Pro Graphics Right in Notes:** Fixed HEVC `.mp4`/`.mov` sniffing so 4K H.265/HEVC videos classify as `.video` (never `.heic`), added `.svg`, `.psd`, `.jxl`, and `.ico` graphic sniffing, added out-of-process `QuickLookThumbnailing` rendering fallback for vector/pro graphics (SVG/PSD/RAW), improved 4K video poster frame extraction (`1920px` HiDPI + `.zero` fallback), and added `MediaInspector.resolutionBadge` (`8K`/`4K`/`1440p`/`1080p`) and format labels.
 - **Rich Inline Media Experience:** Upgraded inline images (`2400px` HiDPI, 12pt continuous corners, subtle frame/shadow) and 4K video cards (frosted-glass play button, `4K · MP4` and duration pills, hardware-accelerated `AVPlayerView` inline playback) with an Apple-style `.ultraThinMaterial` hover toolbar (**S · M · L · Full** width presets + full-bleed Preview/Theater), plus a dedicated **Insert Graphics or 4K Video** picker in the editor bar.
 - **Expand Each Note & Effortless Naming:** Added one-click **Expand / Collapse Note** (`⌃⌘E` + toolbar button) to fill the entire window, **Expand Page Width** toggle (`760pt` ↔ `1260pt` wide canvas for 4K video & graphics), inline **Rename** directly in the note list & grid (`ItemMenu → Rename`), prominent `"Untitled Note"` title header focused first on `⌘N`, and live active note title + scope subtitle in the window bar.
-- **Native Apple macOS Look:** Enabled native translucent macOS sidebar vibrancy, richer `52×52` list and `112pt` gallery/grid thumbnails with `4K`/video play badges, and full WCAG 2.1 AA contrast compliance (218/218 tests passing, 0 Swift compiler warnings).
+- **Native Apple macOS Look:** Enabled native translucent macOS sidebar vibrancy, richer `52×52` list and `112pt` gallery/grid thumbnails with `4K`/video play badges, and full WCAG 2.1 AA contrast compliance.
 
 # v1.0.0 (Build 3) — Project Crucible Cycle 3
 

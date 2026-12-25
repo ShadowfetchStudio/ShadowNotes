@@ -4,11 +4,12 @@ A native, offline notebook for Apple silicon and Intel Macs targeting macOS 14 o
 
 ## First five minutes
 
-1. Open ShadowNotes and type in the first note. Use ⌘N for another note, ⇧⌘N for a notebook or ⌃⌘N for quick capture.
-2. Drag a file onto the editor or press ⇧⌘K. Choose Copy to keep it in backups. Link depends on the original remaining available.
-3. Use ⌥⌘F to search across notes. Scanned images use on-device Vision when enabled in Privacy. Check recognition against the original.
-4. Press ⌥⌘N to start a board. Choose a template, move the cards and connect related ideas. Use Undo to reverse edits.
-5. Use Settings → Storage & Backups → Back Up Everything before moving computers. Recover deleted notes from Trash first.
+1. Open ShadowNotes and type in the first note. Use ⌘N for another note, ⇧⌘N for a notebook, ⌃⌘N for quick capture, or ⌃⌘E to expand the active note to fill the window.
+2. Drag graphics, Camera RAW photos, or 4K MP4/MOV video onto the editor (or press ⇧⌘K). Hover any media item to resize (S · M · L · Full) or open full-bleed Preview. Choose Copy to keep it in backups; Link depends on the original remaining available.
+3. Customize your pixel-art desktop companion in Settings → Desktop Pet — it walks along the bottom of your screen and opens ShadowNotes with a click.
+4. Use ⌥⌘F to search across notes. Scanned images use on-device Vision when enabled in Privacy. Check recognition against the original.
+5. Press ⌥⌘N to start a board. Choose a template, move the cards and connect related ideas. Use Undo to reverse edits.
+6. Use Settings → Storage & Backups → Back Up Everything before moving computers. Recover deleted notes from Trash first.
 
 Agents are optional. Read [setup and revocation](Docs/AGENTS.md) before sharing a notebook. See the [protocol](Docs/CONNECTOR_SPEC.md) and [security notes](SECURITY.md).
 
