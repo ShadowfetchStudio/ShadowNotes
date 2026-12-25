@@ -1,6 +1,7 @@
-# Unreleased
+# v1.0.0 (Build 3) — Project Crucible Cycle 3
 
-## Build 3 — Project Crucible Cycle 3 Hardening
+### Distribution & Certification
+- Universal `x86_64` + `arm64` macOS bundle (`ShadowNotes.app` + `Contents/Helpers/shadownotes-agent`) signed with Developer ID (`MJ53Q33F9P`), hardened runtime, secure timestamp, Apple notarized (`5187d5a8-7e0e-42bc-a3a7-ea108f2c4f65`), stapled, and Gatekeeper-verified (`ShadowNotes-1.0.0-macOS.zip`, SHA-256 `cb8ed99f30a5a55074c529a880f02d8fbd5bf032035c9fd30f44a26800238674`).
 
 ### Security & Data Integrity
 - Fixed Build 2 nested notebook permission inheritance (`Store+Agents.swift`): each notebook grant is independent and verified by `query_verified` (schema v3).
