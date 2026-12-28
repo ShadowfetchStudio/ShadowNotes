@@ -1,5 +1,6 @@
 # 1.2.0 (Build 6) · review candidate
 
+- Sidebar counts use stronger ink and heavier digits for readability in inactive windows.
 - Check Database now distinguishes missing or mismatched search entries from database damage. Maintenance includes recovery instructions and accessibility hints.
 - Cancelling a rebuild rolls back the current batch or full realignment. Completion is reported once after cleanup.
 - Regression coverage includes current-format index damage, interrupted repair, retry and reopening.

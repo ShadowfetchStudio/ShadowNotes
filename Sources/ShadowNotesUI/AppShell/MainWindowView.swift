@@ -451,8 +451,8 @@ private struct SidebarCount: ViewModifier {
     @Environment(\.backgroundProminence) private var prominence
 
     func body(content: Content) -> some View {
-        let color: Color = selected || prominence == .increased ? .primary : Theme.secondaryInk
-        content.badge(count > 0 ? Text(count, format: .number).font(.callout.monospacedDigit()).foregroundStyle(color) : nil)
+        let color: Color = selected || prominence == .increased ? .primary : Theme.ink
+        content.badge(count > 0 ? Text(count, format: .number).font(.callout.weight(.semibold).monospacedDigit()).foregroundStyle(color) : nil)
     }
 }
 
