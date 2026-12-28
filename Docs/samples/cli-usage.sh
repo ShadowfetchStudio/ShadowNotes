@@ -1,6 +1,6 @@
 #!/bin/sh
 # Command-line use of the ShadowNotes helper. Keep the token in a private file, never on the command line.
-#   printf '%s\n' 'sn1_…' > ~/.shadownotes-token && chmod 600 ~/.shadownotes-token
+# Create ~/.shadownotes-token with mode 600 and enter the token in a private editor to keep it out of shell history.
 HELPER="/Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent"
 TOKEN_FILE="$HOME/.shadownotes-token"
 

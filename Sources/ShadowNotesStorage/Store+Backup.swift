@@ -37,18 +37,29 @@ public enum CollisionPolicy: String, CaseIterable, Sendable {
     case skip
     /// Import the archived copy next to the existing one, with a new identity.
     case keepBoth
-    /// Replace the existing item (a revision of the current note is saved first).
+    /// Keep note history or a private recovery copy of a changed board before replacement.
     case replace
 }
 
 public struct ImportSummary: Equatable, Sendable {
     public var notebooks = 0, notes = 0, boards = 0, attachments = 0, skipped = 0, replaced = 0, duplicated = 0
     public var missingMedia: [String] = []
+    public var preservedBoards = 0
+    public var preservedNotes = 0
 }
 
 enum ArchiveTool {
     static let maxEntries = 500_000
-    static let maxUncompressedBytes: Int64 = 200 * 1024 * 1024 * 1024
+
+    struct ReadLimits {
+        var entries = UInt64(ArchiveTool.maxEntries)
+        var bytes: UInt64 = 200 * 1024 * 1024 * 1024
+        var ratioThreshold: UInt64 = 512 * 1024 * 1024
+
+        func excessiveExpansion(_ output: UInt64, from input: UInt64) -> Bool {
+            output > ratioThreshold && output / max(input, 1) > 200
+        }
+    }
 
     static func run(_ tool: String, _ args: [String]) throws -> (status: Int32, output: String) {
         let p = Process()
@@ -114,7 +125,8 @@ enum ArchiveTool {
 
     /// Parses and extracts a ZIP32/ZIP64 archive in-process: validates Central and Local headers together, refuses symlinks
     /// and traversal paths up front, enforces live decompression byte/ratio limits, checks CRC32, and writes files with O_NOFOLLOW.
-    static func unzipValidated(_ archive: URL, to destination: URL) throws {
+    /// A nil destination exercises the identical decoder and limits without writing a second copy.
+    static func unzipValidated(_ archive: URL, to destination: URL?, limits: ReadLimits = .init()) throws {
         let invalid = StorageError("archive_invalid", "That file is not a ShadowNotes backup (it is not a readable archive).")
         let unsafe = StorageError("archive_unsafe", "That archive contains unsafe entries and was not opened.")
         let fd = Darwin.open(archive.path, O_RDONLY | O_CLOEXEC)
@@ -158,7 +170,7 @@ enum ArchiveTool {
                 cdOffset = readU64(z64, 48)
             }
         }
-        guard entryCount <= UInt64(maxEntries), cdSize <= 256 * 1024 * 1024,
+        guard entryCount <= limits.entries, cdSize <= 256 * 1024 * 1024,
               let cdEnd = cdOffset.addingReportingOverflow(cdSize).overflow ? nil : cdOffset + cdSize,
               cdEnd <= fileSize else { throw invalid }
 
@@ -229,16 +241,17 @@ enum ArchiveTool {
             cursor = headerEnd
         }
 
-        let freeBytes = UInt64(max(0, (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max))
-        let maxBytes = UInt64(maxUncompressedBytes)
-        if declaredUncompressed > maxBytes || (declaredUncompressed > 512 * 1024 * 1024 && declaredUncompressed / max(declaredCompressed, 1) > 200) {
+        if declaredUncompressed > limits.bytes || limits.excessiveExpansion(declaredUncompressed, from: declaredCompressed) {
             throw StorageError("archive_unsafe", "That archive expands to an unreasonable size and was not opened.")
         }
-        if declaredUncompressed > freeBytes { throw StorageError.diskFull }
-
         let fm = FileManager.default
-        try fm.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let basePath = destination.resolvingSymlinksInPath().path
+        var freeBytes = UInt64.max
+        if let destination {
+            freeBytes = UInt64(max(0, (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max))
+            if declaredUncompressed > freeBytes { throw StorageError.diskFull }
+            try fm.createDirectory(at: destination, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let basePath = destination?.resolvingSymlinksInPath().path
         var totalWritten: UInt64 = 0
         var totalRead: UInt64 = 0
 
@@ -261,21 +274,26 @@ enum ArchiveTool {
 
             let cleanName = entry.name.hasSuffix("/") ? String(entry.name.dropLast()) : entry.name
             if cleanName.isEmpty { continue }
-            let target = destination.appendingPathComponent(cleanName)
-            let parent = target.deletingLastPathComponent()
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let resolvedParent = parent.resolvingSymlinksInPath().path
-            guard resolvedParent == basePath || resolvedParent.hasPrefix(basePath + "/") else { throw unsafe }
-            if entry.isDirectory {
-                try fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var outFD: Int32 = -1
+            if let destination, let basePath {
+                let target = destination.appendingPathComponent(cleanName)
+                let parent = target.deletingLastPathComponent()
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                let resolvedParent = parent.resolvingSymlinksInPath().path
+                guard resolvedParent == basePath || resolvedParent.hasPrefix(basePath + "/") else { throw unsafe }
+                if entry.isDirectory {
+                    try fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    continue
+                }
+                outFD = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+                guard outFD >= 0 else { throw unsafe }
+            } else if entry.isDirectory {
                 continue
             }
-
-            let outFD = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-            guard outFD >= 0 else { throw unsafe }
-            defer { Darwin.close(outFD) }
+            defer { if outFD >= 0 { Darwin.close(outFD) } }
 
             func writeBytes(_ ptr: UnsafeRawPointer, count: Int) throws {
+                guard outFD >= 0 else { return }
                 var off = 0
                 while off < count {
                     let n = Darwin.write(outFD, ptr.advanced(by: off), count - off)
@@ -294,11 +312,11 @@ enum ArchiveTool {
                 let (ew, eo) = writtenForEntry.addingReportingOverflow(addedOut)
                 let (tw, to) = totalWritten.addingReportingOverflow(addedOut)
                 let (tr, ro) = totalRead.addingReportingOverflow(addedIn)
-                guard !eo, !to, !ro, ew <= entry.uncompressedSize, tw <= maxBytes else {
+                guard !eo, !to, !ro, ew <= entry.uncompressedSize, tw <= limits.bytes else {
                     throw StorageError("archive_unsafe", "That archive expands past its declared size and was not opened.")
                 }
                 if tw > freeBytes { throw StorageError.diskFull }
-                if tw > 512 * 1024 * 1024 && tw / max(tr, 1) > 200 {
+                if limits.excessiveExpansion(tw, from: tr) {
                     throw StorageError("archive_unsafe", "That archive expands to an unreasonable size and was not opened.")
                 }
                 writtenForEntry = ew; totalWritten = tw; totalRead = tr
@@ -372,7 +390,7 @@ enum ArchiveTool {
                 throw StorageError("archive_corrupt", "A file inside the backup failed its integrity check. Nothing was imported.")
             }
         }
-        try rejectUnsafeEntries(in: destination)
+        if let destination { try rejectUnsafeEntries(in: destination) }
     }
 
     /// After extraction: nothing but regular files and directories, and nothing that resolves outside the destination.
@@ -423,26 +441,67 @@ enum ArchiveTool {
         return entries.sorted { $0.path < $1.path }
     }
 
-    static func sha256(of url: URL) throws -> String {
+    static func hex(_ digest: SHA256.Digest) -> String {
+        let alphabet = Array("0123456789abcdef".utf8)
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(alphabet[Int(byte >> 4)])
+            bytes.append(alphabet[Int(byte & 15)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func sha256(of url: URL, isCancelled: () -> Bool = { false }) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
         while true {
+            if isCancelled() { throw StorageError("cancelled", "Import cancelled.") }
             let chunk = try autoreleasepool { try handle.read(upToCount: 1 << 20) } ?? Data()
             if chunk.isEmpty { break }
             hasher.update(data: chunk)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return hex(hasher.finalize())
     }
 }
 
 extension Store {
     // MARK: - Backup
 
-    /// Writes a portable `.shadownotes` archive: manifest, JSON records, original media bytes, checksums and a readable Markdown copy.
+    /// Writes a portable ZIP archive: manifest, JSON records, original media bytes, checksums and a readable Markdown copy.
     /// - Parameter notebookIDs: limit to these notebooks (and their sub-notebooks); `nil` backs up everything including the Inbox and Trash.
     @discardableResult
     public func exportArchive(to destination: URL, notebookIDs: Set<UUID>? = nil, progress: ((Double) -> Void)? = nil) throws -> ArchiveManifest {
+        try exportArchive(to: destination, notebookIDs: notebookIDs, limits: .init(), progress: progress)
+    }
+
+    @discardableResult
+    func exportArchive(to destination: URL, notebookIDs: Set<UUID>? = nil, limits: ArchiveTool.ReadLimits,
+                       progress: ((Double) -> Void)? = nil) throws -> ArchiveManifest {
+        // Existing API clients also save a sibling ZIP next to the database.
+        // Never allow those clients to overwrite live data or use a managed subfolder.
+        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        if destination.pathExtension.lowercased() != "zip" ||
+            parent.path != paths.root.resolvingSymlinksInPath().standardizedFileURL.path {
+            try SingleFileExport.checkDestination(destination, outside: paths)
+        }
+        let manifest = try SingleFileExport.write(to: destination) { staged in
+            let collected = try collectArchive(to: staged, notebookIDs: notebookIDs, limits: limits, progress: progress)
+            // Only the finished ZIP tells us the directory count and expansion of every streamed prefix.
+            do {
+                try ArchiveTool.unzipValidated(staged, to: nil, limits: limits)
+            } catch {
+                throw StorageError("archive_failed", "The new ZIP failed restore checks. The previous backup is unchanged. \(error.localizedDescription)")
+            }
+            return collected
+        }
+        progress?(1)
+        return manifest
+    }
+
+    private func collectArchive(to destination: URL, notebookIDs: Set<UUID>?, limits: ArchiveTool.ReadLimits,
+                                progress: ((Double) -> Void)?) throws -> ArchiveManifest {
         flushIndex()
         let fm = FileManager.default
         let work = paths.staging.appendingPathComponent("export-" + UUID().uuidString, isDirectory: true)
@@ -477,7 +536,7 @@ extension Store {
         }
         try write(allNotebooks, "records/notebooks.json")
         try write(summaries, "records/items.json")
-        try write(notebookIDs == nil ? smartCollections() : [], "records/smart_collections.json")
+        try write(notebookIDs == nil ? archiveCollections() : [], "records/smart_collections.json")
 
         var attachmentIDs = Set<UUID>()
         let titles = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0.displayTitle) })
@@ -518,6 +577,7 @@ extension Store {
         }
 
         var archived: [ArchiveAttachment] = []
+        var mediaBudget = limits.bytes
         let ordered = attachmentIDs.sorted { $0.uuidString < $1.uuidString }
         for (index, id) in ordered.enumerated() {
             let missing = StorageError("file_missing", "A referenced attachment is missing. Restore it before replacing the backup.")
@@ -529,6 +589,11 @@ extension Store {
                   let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw missing }
             let dir = work.appendingPathComponent("media/\(sha)", isDirectory: true)
             if !fm.fileExists(atPath: dir.path) {
+                // Reject oversized media libraries before hashing or compressing the staged tree.
+                guard size >= 0, UInt64(size) <= mediaBudget else {
+                    throw StorageError("archive_failed", "Copied media exceeds the restore size limit. The previous backup is unchanged.")
+                }
+                mediaBudget -= UInt64(size)
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 // Original bytes, stored under the checksum; APFS clones make this instant where available.
                 try fm.copyItem(at: source, to: dir.appendingPathComponent("data"))
@@ -548,7 +613,6 @@ extension Store {
         try write(manifest, "manifest.json")
         progress?(0.9)
         try ArchiveTool.zip(directory: work, to: destination)
-        progress?(1)
         return manifest
     }
 
@@ -595,12 +659,16 @@ extension Store {
     @discardableResult
     public func importArchive(from url: URL, collisions: CollisionPolicy = .skip, progress: ((Double) -> Void)? = nil) throws -> ImportSummary {
         let fm = FileManager.default
+        try recoverInterruptedArchiveImports()
         let (manifest, root) = try Self.verifyArchive(at: url, staging: paths.staging)
         defer {
-            // The verified copy lives directly under staging, possibly one level above `root`.
-            var top = root
-            while top.deletingLastPathComponent().path != paths.staging.path, top.pathComponents.count > 2 { top = top.deletingLastPathComponent() }
-            try? fm.removeItem(at: top)
+            // Verification permits exactly one enclosing folder. Never walk
+            // beyond the specific temporary extraction allocated for this call.
+            let parent = root.deletingLastPathComponent()
+            let work = parent.path == paths.staging.path ? root : parent
+            if work.deletingLastPathComponent().path == paths.staging.path, work.lastPathComponent.hasPrefix("import-") {
+                try? fm.removeItem(at: work)
+            }
         }
         func read<T: Decodable>(_ type: T.Type, _ path: String) throws -> T {
             do { return try JSON.decoder.decode(type, from: Data(contentsOf: root.appendingPathComponent(path))) }
@@ -609,7 +677,9 @@ extension Store {
         let archivedNotebooks = try read([Notebook].self, "records/notebooks.json")
         let summaries = try read([ItemSummary].self, "records/items.json")
         let archivedAttachments = try read([ArchiveAttachment].self, "records/attachments.json")
-        let collections = (try? read([SmartCollection].self, "records/smart_collections.json")) ?? []
+        let collectionPath = "records/smart_collections.json"
+        let collections = try manifest.files.contains(where: { $0.path == collectionPath })
+            ? read([SmartCollection].self, collectionPath) : []
         let archivedIDs = Set(archivedAttachments.map { $0.attachment.id })
         let invalid = StorageError("archive_corrupt", "The backup contains inconsistent records. Nothing was imported.")
         guard archivedIDs.count == archivedAttachments.count, archivedIDs.count == manifest.attachmentCount,
@@ -618,45 +688,104 @@ extension Store {
               summaries.filter({ $0.kind == .board }).count == manifest.boardCount,
               Set(archivedNotebooks.map(\.id)).count == archivedNotebooks.count,
               archivedNotebooks.count == manifest.notebookCount else { throw invalid }
+        func checkedRecord(for item: ItemSummary) throws -> ArchiveItem {
+            let path = "records/\(item.kind == .note ? "notes" : "boards")/\(item.id.uuidString).json"
+            let record = try read(ArchiveItem.self, path)
+            guard record.summary == item else { throw invalid }
+            switch item.kind {
+            case .note:
+                guard let blocks = record.blocks, record.board == nil,
+                      Set(blocks.map(\.id)).count == blocks.count,
+                      archivedIDs.isSuperset(of: blocks.compactMap(\.attachmentID)) else { throw invalid }
+            case .board:
+                guard let board = record.board, record.blocks == nil,
+                      archivedIDs.isSuperset(of: board.nodes.compactMap(\.attachmentID)) else { throw invalid }
+                let nodes = Set(board.nodes.map(\.id))
+                guard nodes.count == board.nodes.count, Set(board.edges.map(\.id)).count == board.edges.count,
+                      board.edges.allSatisfy({ nodes.contains($0.from) && nodes.contains($0.to) && $0.from != $0.to })
+                else { throw invalid }
+            }
+            return record
+        }
         var summary = ImportSummary()
 
-        // Media first: objects are content-addressed, so re-importing identical bytes is harmless and nothing is duplicated.
-        // Track newly created objects so they are cleaned up if the database transaction fails.
-        var createdObjects: [URL] = []
+        // Verify before taking the writer lock. Keep bytes in the extracted
+        // directory until we know which records the user elected to restore.
+        var journal = ArchiveInstallJournal()
+        var verified = [String: ArchiveInstallJournal.Identity]()
+        let changedMedia = StorageError("archive_changed", "Media changed during restore. Please try again.")
         do {
             for (index, entry) in archivedAttachments.enumerated() {
                 let a = entry.attachment
+                guard a.byteSize >= 0, a.storage == .copied || a.sha256 == nil else { throw invalid }
                 if a.storage == .copied {
                     guard let sha = a.sha256, ArchiveTool.isDigest(sha) else { throw invalid }
                     let source = root.appendingPathComponent("media/\(sha)/data")
                     guard let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize, Int64(size) == a.byteSize else { throw invalid }
-                    guard try ArchiveTool.sha256(of: source) == sha else { throw StorageError("archive_corrupt", "Media for “\(a.filename)” does not match its checksum. Nothing was imported.") }
+                    if verified[sha] != nil || journal.staged[sha] != nil {
+                        progress?(0.6 * Double(index + 1) / Double(archivedAttachments.count))
+                        continue
+                    }
+                    guard let staged = ArchiveInstallJournal.Identity(source),
+                          try ArchiveTool.sha256(of: source) == sha else { throw StorageError("archive_corrupt", "Media for “\(a.filename)” does not match its checksum. Nothing was imported.") }
                     let dest = objectURL(sha: sha)
-                    try sync {
-                        if fm.fileExists(atPath: dest.path) {
-                            guard try ArchiveTool.sha256(of: dest) == sha else { throw StorageError("archive_corrupt", "An existing media file is damaged. Restore the backup into a new workspace.") }
-                        } else {
-                            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                            try fm.copyItem(at: source, to: dest)
-                            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-                            createdObjects.append(dest)
-                        }
+                    if fm.fileExists(atPath: dest.path) {
+                        guard let identity = ArchiveInstallJournal.Identity(dest), try ArchiveTool.sha256(of: dest) == sha else { throw StorageError("archive_corrupt", "An existing media file is damaged. Restore the backup into a new workspace.") }
+                        verified[sha] = identity
+                    } else {
+                        journal.staged[sha] = staged
                     }
                 }
                 progress?(0.6 * Double(index + 1) / Double(max(archivedAttachments.count, 1)))
             }
 
             try sync {
+                try journal.prepare(db)
                 try db.transaction {
+                    try journal.claim(db)
+                    // Plan identities before importing any record. A note may
+                    // refer to a later board, itself or another restored note.
+                    var remappedItems: [UUID: UUID] = [:]
+                    var neededAttachments = Set<UUID>()
+                    for original in summaries {
+                        let record = try checkedRecord(for: original)
+                        if item(original.id) != nil {
+                            if collisions == .skip { continue }
+                            if collisions == .keepBoth { remappedItems[original.id] = UUID() }
+                        }
+                        if let blocks = record.blocks { neededAttachments.formUnion(blocks.compactMap(\.attachmentID)) }
+                        if let doc = record.board { neededAttachments.formUnion(doc.nodes.compactMap(\.attachmentID)) }
+                    }
+                    func restoredLink(_ link: String) -> String {
+                        guard let id = ItemLink.itemID(from: link), let newID = remappedItems[id] else { return link }
+                        return ItemLink.url(for: newID)
+                    }
                     var remappedAttachments: [UUID: UUID] = [:]
-                    for entry in archivedAttachments {
+                    for entry in archivedAttachments where neededAttachments.contains(entry.attachment.id) {
                         var a = entry.attachment
                         a.filename = Validation.sanitizeFilename(a.filename)
-                        if let existing = attachment(a.id) {
-                            // Never silently bind an imported note to a different existing file on UUID collision.
-                            if existing.storage == a.storage && existing.sha256 == a.sha256 && existing.contentType == a.contentType {
-                                continue
+                        if let sha = a.sha256 {
+                            let dest = objectURL(sha: sha)
+                            if let prior = verified[sha] {
+                                guard ArchiveInstallJournal.Identity(dest) == prior else { throw changedMedia }
+                            } else {
+                                guard !fm.fileExists(atPath: dest.path) else { throw changedMedia }
+                                let source = root.appendingPathComponent("media/\(sha)/data")
+                                guard let identity = journal.staged[sha], ArchiveInstallJournal.Identity(source) == identity else {
+                                    throw StorageError("archive_changed", "Media changed during restore. Please try again.")
+                                }
+                                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: source.path)
+                                try fm.moveItem(at: source, to: dest)
+                                guard ArchiveInstallJournal.Identity(dest) == identity else { throw changedMedia }
+                                verified[sha] = identity
                             }
+                        }
+                        if let existing = attachment(a.id) {
+                            // Two nil hashes do not identify a linked file.
+                            if a.storage == .copied, existing.storage == .copied, existing.sha256 == a.sha256,
+                               existing.filename == a.filename, existing.contentType == a.contentType,
+                               existing.byteSize == a.byteSize, existing.category == a.category { continue }
                             let newID = UUID()
                             remappedAttachments[a.id] = newID
                             a.id = newID
@@ -686,50 +815,72 @@ extension Store {
                     guard pending.isEmpty else { throw invalid }
                     for original in summaries {
                         var item = original
-                        let path = "records/\(item.kind == .note ? "notes" : "boards")/\(item.id.uuidString).json"
-                        let record = try read(ArchiveItem.self, path)
-                        guard record.summary == original else { throw invalid }
-                        switch original.kind {
-                        case .note:
-                            guard let blocks = record.blocks, record.board == nil,
-                                  archivedIDs.isSuperset(of: blocks.compactMap(\.attachmentID)) else { throw invalid }
-                        case .board:
-                            guard let board = record.board, record.blocks == nil,
-                                  archivedIDs.isSuperset(of: board.nodes.compactMap(\.attachmentID)) else { throw invalid }
-                        }
+                        let record = try checkedRecord(for: original)
                         if let nb = item.notebookID, notebook(nb) == nil { item.notebookID = nil }
                         var remapNodes = false
                         if let existing = self.item(item.id) {
                             switch collisions {
                             case .skip: summary.skipped += 1; continue
                             case .keepBoth:
-                                item.id = UUID(); item.title = Validation.cleanTitle(item.title + " (restored)"); remapNodes = true
+                                guard let newID = remappedItems[item.id] else { throw invalid }
+                                item.id = newID
+                                if item.title.count + 11 <= Limits.maxTitleLength { item.title += " (restored)" }
+                                remapNodes = true
                                 summary.duplicated += 1
                             case .replace:
                                 guard existing.kind == item.kind else {
                                     throw StorageError("invalid_state", "Cannot replace an existing \(existing.kind.rawValue) with an archived \(item.kind.rawValue) that shares its ID. Use Keep Both instead.")
                                 }
-                                if existing.kind == .note { try snapshot(existing, reason: "Before restoring from a backup") }
+                                let organizationChanged = Set(item.tags) != Set(existing.tags) ||
+                                    item.notebookID != existing.notebookID || item.isFavorite != existing.isFavorite ||
+                                    item.isPinned != existing.isPinned || (item.trashedAt == nil) != (existing.trashedAt == nil)
+                                if existing.kind == .note {
+                                    try snapshot(existing, reason: "Before restoring from a backup")
+                                    if organizationChanged {
+                                        try preserveNoteBeforeRestore(existing)
+                                        summary.preservedNotes += 1
+                                    }
+                                } else if let incoming = record.board {
+                                    // Boards have no note revision history. Preserve the whole
+                                    // graph inside this same transaction, including its media
+                                    // references, before replacing anything the writer changed.
+                                    let current = try boardDocument(existing.id)
+                                    let relinked = incoming.nodes.contains { node in
+                                        node.attachmentID.map { remappedAttachments[$0] != nil } ?? false
+                                    }
+                                    if current != incoming || relinked || item.title != existing.title || organizationChanged {
+                                        try preserveBoardBeforeRestore(existing, current)
+                                        summary.preservedBoards += 1
+                                    }
+                                }
                                 let existingRowID = try db.first("SELECT rowid FROM items WHERE id = ?", [existing.id]) { $0.int64("rowid") }
                                 for table in ["blocks", "nodes", "edges"] { try db.run("DELETE FROM \(table) WHERE item_id = ?", [existing.id]) }
-                                try db.run("DELETE FROM attachment_refs WHERE item_id = ?", [existing.id])
+                                try removeAttachmentReferences(itemID: existing.id)
                                 try db.run("DELETE FROM links WHERE source_item_id = ?", [existing.id])
                                 try db.run("DELETE FROM item_tags WHERE item_id = ?", [existing.id])
                                 try deleteSearchEntry(existing.id, rowid: existingRowID)
+                                // Inbox origin belongs to the trashed version, never its replacement.
+                                try db.run("DELETE FROM meta WHERE key = ?", ["inboxOrigin:" + existing.id.uuidString])
                                 try db.run("DELETE FROM items WHERE id = ?", [existing.id])
                                 item.revision = existing.revision + 1
                                 summary.replaced += 1
                             }
                         }
-                        item.title = Validation.cleanTitle(item.title)
+                        item.title = try Validation.validatedTitle(item.title)
                         if let thumb = item.thumbnailAttachmentID, let remapped = remappedAttachments[thumb] { item.thumbnailAttachmentID = remapped }
                         try insertItem(item)
                         switch item.kind {
                         case .note:
                             var rawBlocks = record.blocks ?? []
-                            if !remappedAttachments.isEmpty {
-                                for i in rawBlocks.indices {
-                                    if let a = rawBlocks[i].attachmentID, let r = remappedAttachments[a] { rawBlocks[i].attachmentID = r }
+                            for i in rawBlocks.indices {
+                                if let a = rawBlocks[i].attachmentID, let r = remappedAttachments[a] { rawBlocks[i].attachmentID = r }
+                                guard !remappedItems.isEmpty else { continue }
+                                rawBlocks[i].url = restoredLink(rawBlocks[i].url)
+                                for j in rawBlocks[i].runs.indices {
+                                    guard let link = rawBlocks[i].runs[j].link else { continue }
+                                    let newLink = restoredLink(link)
+                                    if rawBlocks[i].runs[j].text == link { rawBlocks[i].runs[j].text = newLink }
+                                    rawBlocks[i].runs[j].link = newLink
                                 }
                             }
                             let blocks = try Validation.sanitizeBlocks(rawBlocks, regenerateIDs: remapNodes || blockIDsInUse(rawBlocks))
@@ -738,21 +889,14 @@ extension Store {
                             summary.notes += 1
                         case .board:
                             var doc = record.board ?? BoardDocument()
-                            if !remappedAttachments.isEmpty {
-                                for i in doc.nodes.indices {
-                                    if let a = doc.nodes[i].attachmentID, let r = remappedAttachments[a] { doc.nodes[i].attachmentID = r }
-                                }
+                            for i in doc.nodes.indices {
+                                if let a = doc.nodes[i].attachmentID, let r = remappedAttachments[a] { doc.nodes[i].attachmentID = r }
+                                if let id = doc.nodes[i].targetItemID, let copy = remappedItems[id] { doc.nodes[i].targetItemID = copy }
+                                doc.nodes[i].url = restoredLink(doc.nodes[i].url)
                             }
                             if remapNodes || nodeIDsInUse(doc.nodes) || edgeIDsInUse(doc.edges) {
-                                var map: [UUID: UUID] = [:]
-                                for i in doc.nodes.indices { let n = UUID(); map[doc.nodes[i].id] = n; doc.nodes[i].id = n }
-                                doc.edges = doc.edges.compactMap { e in
-                                    guard let f = map[e.from], let t = map[e.to] else { return nil }
-                                    return BoardEdge(from: f, to: t, label: e.label, directed: e.directed)
-                                }
+                                doc = try Self.independentBoard(doc)
                             }
-                            let ids = Set(doc.nodes.map(\.id))
-                            doc.edges = doc.edges.filter { ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }
                             try db.run("UPDATE items SET viewport = ? WHERE id = ?", [try JSON.string(doc.viewport), item.id])
                             try writeBoardChange(BoardChange(upsertNodes: doc.nodes, upsertEdges: doc.edges), boardID: item.id)
                             let savedDoc = try boardDocument(item.id)
@@ -762,16 +906,17 @@ extension Store {
                         if !item.tags.isEmpty { try setTags(item.tags, for: item.id) }
                         else { try reindex(item.id) }
                     }
-                    let existingCollectionIDs = Set(smartCollections().map(\.id))
+                    let existingCollectionIDs = Set(try db.query("SELECT id FROM smart_collections") { $0.uuid("id") })
                     for c in collections where !existingCollectionIDs.contains(c.id) { try saveSmartCollection(c) }
                 }
             }
         } catch {
-            for url in createdObjects { try? fm.removeItem(at: url) }
+            // If cleanup also fails, the durable journal remains for the next attempt.
+            try? recoverInterruptedArchiveImports()
             throw error
         }
         progress?(1)
-        notify([.items, .notebooks, .tags, .content, .attachments, .collections])
+        notify([.items, .notebooks, .tags, .content, .attachments, .collections], items: summaries.map(\.id), source: "archiveRestore")
         return summary
     }
 
@@ -793,6 +938,37 @@ extension Store {
         return false
     }
 
+    // Earlier Versions only stores title and blocks. Keep the previous
+    // organization separately, outside any grants on the restored note.
+    private func preserveNoteBeforeRestore(_ existing: ItemSummary) throws {
+        var kept = existing
+        kept.id = UUID()
+        let location = existing.notebookID.flatMap { notebook($0)?.name } ?? "Inbox"
+        kept.title = String("Before restore (\(location)) — \(existing.displayTitle)".prefix(Limits.maxTitleLength))
+        kept.notebookID = try privateRecoveryNotebook()
+        kept.revision = 1
+        let copy = try Validation.sanitizeBlocks(blocks(of: existing.id), regenerateIDs: true)
+        try insertItem(kept)
+        try writeBlocks(copy, itemID: kept.id)
+        try refreshDerived(noteID: kept.id, blocks: copy)
+        try setTags(kept.tags, for: kept.id)
+    }
+
+    private func preserveBoardBeforeRestore(_ existing: ItemSummary, _ document: BoardDocument) throws {
+        let copy = try Self.independentBoard(document)
+        var kept = existing
+        kept.id = UUID()
+        kept.notebookID = try privateRecoveryNotebook()
+        let named = "Before restore — " + (existing.title.isEmpty ? "Untitled board" : existing.title)
+        if named.count <= Limits.maxTitleLength { kept.title = named }
+        kept.revision = 1
+        try insertItem(kept)
+        try db.run("UPDATE items SET viewport = ? WHERE id = ?", [try JSON.string(copy.viewport), kept.id])
+        try writeBoardChange(BoardChange(upsertNodes: copy.nodes, upsertEdges: copy.edges), boardID: kept.id)
+        try refreshDerived(boardID: kept.id, preloaded: copy)
+        try setTags(kept.tags, for: kept.id)
+    }
+
     private func edgeIDsInUse(_ edges: [BoardEdge]) -> Bool {
         for edge in edges {
             if ((try? db.scalarInt("SELECT EXISTS(SELECT 1 FROM edges WHERE id = ?)", [edge.id])) ?? 0) != 0 {
@@ -803,53 +979,6 @@ extension Store {
     }
 
     // MARK: - Export selected items
-
-    public enum TextExportFormat: String, CaseIterable, Sendable { case markdown, plainText }
-
-    /// Exports notes as Markdown (with an `attachments` folder holding the original files) or plain text.
-    /// Markdown cannot represent underline exactly, table cell formatting, image sizes or board layout; plain text drops all formatting.
-    @discardableResult
-    public func exportNotes(_ ids: [UUID], to directory: URL, format: TextExportFormat) throws -> [URL] {
-        let fm = FileManager.default
-        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        var written: [URL] = [], used = Set<String>()
-        for id in ids {
-            guard let item = item(id) else { continue }
-            var base = Validation.sanitizeFilename(item.displayTitle), n = 2
-            let ext = format == .markdown ? "md" : "txt"
-            while fm.fileExists(atPath: directory.appendingPathComponent(base + "." + ext).path) || !used.insert(base.lowercased()).inserted { base = Validation.sanitizeFilename(item.displayTitle) + " \(n)"; n += 1 }
-            let dest = directory.appendingPathComponent(base + "." + ext)
-            let text: String
-            switch item.kind {
-            case .board:
-                let doc = try board(id).document
-                text = BoardOutline.markdown(title: item.title, doc: doc, itemTitle: { self.item($0)?.displayTitle })
-            case .note:
-                let blocks = try note(id).blocks
-                if format == .plainText { text = Markdown.plainText(title: item.title, blocks: blocks) } else {
-                    let mediaDir = directory.appendingPathComponent("attachments", isDirectory: true)
-                    var names: [UUID: String] = [:]
-                    for a in attachments(of: id) {
-                        guard let source = resolve(a).url else { continue }
-                        try fm.createDirectory(at: mediaDir, withIntermediateDirectories: true)
-                        var name = a.filename, k = 2
-                        while fm.fileExists(atPath: mediaDir.appendingPathComponent(name).path) {
-                            if let sha = a.sha256, (try? ArchiveTool.sha256(of: mediaDir.appendingPathComponent(name))) == sha { break }
-                            let stem = (a.filename as NSString).deletingPathExtension
-                            let ext = (a.filename as NSString).pathExtension
-                            name = ext.isEmpty ? "\(stem) \(k)" : "\(stem) \(k).\(ext)"; k += 1
-                        }
-                        if !fm.fileExists(atPath: mediaDir.appendingPathComponent(name).path) { try fm.copyItem(at: source, to: mediaDir.appendingPathComponent(name)) }
-                        names[a.id] = "attachments/" + name
-                    }
-                    text = Markdown.export(title: item.title, blocks: blocks, attachmentPath: { names[$0] }, itemTitle: { self.item($0)?.displayTitle })
-                }
-            }
-            try Data(text.utf8).write(to: dest, options: .withoutOverwriting)
-            written.append(dest)
-        }
-        return written
-    }
 
     /// Structured JSON for a board (nodes, edges, viewport) in the same shape the archive uses.
     public func exportBoardJSON(_ id: UUID) throws -> Data {

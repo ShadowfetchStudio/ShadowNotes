@@ -49,7 +49,9 @@ final class CrucibleUITests: XCTestCase {
     }
 
     func testWCAGContrastComplianceAcrossLightAndDarkSurfacesAndBoardCards() throws {
-        let appearances = [try XCTUnwrap(NSAppearance(named: .aqua)), try XCTUnwrap(NSAppearance(named: .darkAqua))]
+        let appearances = [try XCTUnwrap(NSAppearance(named: .aqua)), try XCTUnwrap(NSAppearance(named: .darkAqua)),
+                           try XCTUnwrap(NSAppearance(named: .accessibilityHighContrastAqua)),
+                           try XCTUnwrap(NSAppearance(named: .accessibilityHighContrastDarkAqua))]
         let surfaces: [(String, NSColor)] = [
             ("paper", Theme.NS.paper), ("sidebar", Theme.NS.sidebar), ("list", Theme.NS.list),
             ("card", Theme.NS.card), ("selection", Theme.NS.selection), ("codeBackground", Theme.NS.codeBackground),
@@ -74,6 +76,84 @@ final class CrucibleUITests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(contrastRatio(style.accent, on: style.fill, appearance: app), 4.5, "\(app.name.rawValue): board \(key) accent")
             }
         }
+        // Some systems map a requested high contrast appearance back to
+        // standard Aqua while Increase Contrast is off. Check the actual
+        // increased contrast swatches independently of the window server.
+        for isDark in [false, true] {
+            let app = try XCTUnwrap(NSAppearance(named: isDark ? .darkAqua : .aqua))
+            let tokens = [Theme.Variants.ink, Theme.Variants.secondaryInk,
+                          Theme.Variants.tertiaryInk, Theme.Variants.accent]
+            for token in tokens + [Theme.Variants.gold, Theme.Variants.separator] {
+                XCTAssertNotEqual(token.resolve(isDark: isDark, increasedContrast: false),
+                                  token.resolve(isDark: isDark, increasedContrast: true))
+            }
+            for (name, surface) in surfaces {
+                for token in tokens {
+                    let color = token.resolve(isDark: isDark, increasedContrast: true)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(color, on: surface, appearance: app), 4.5, name)
+                }
+                let gold = Theme.Variants.gold.resolve(isDark: isDark, increasedContrast: true)
+                XCTAssertGreaterThanOrEqual(contrastRatio(gold, on: surface, appearance: app), 3, name)
+            }
+        }
+    }
+
+    func testHighlightedRunsKeepContrastAndFormattingAcrossAppearances() throws {
+        let blocks = [
+            ContentBlock(kind: .task, runs: [InlineRun("Done", highlight: true)], checked: true),
+            ContentBlock(kind: .quote, runs: [InlineRun("Quote", highlight: true)]),
+            ContentBlock(kind: .paragraph, runs: [InlineRun("Link", highlight: true, link: "https://example.org")])
+        ]
+        let text = BlockTextConverter.attributedString(from: blocks)
+        for block in blocks {
+            let start = (text.string as NSString).range(of: block.plainText).location
+            let attributes = text.attributes(at: start, effectiveRange: nil)
+            let ink = try XCTUnwrap(attributes[.foregroundColor] as? NSColor)
+            let fill = try XCTUnwrap(attributes[.backgroundColor] as? NSColor)
+            if block.checked { XCTAssertNotNil(attributes[.strikethroughStyle]) }
+            if block.runs.first?.link != nil {
+                XCTAssertNotNil(attributes[.link])
+                XCTAssertNotNil(attributes[.underlineStyle])
+            }
+            for name in [NSAppearance.Name.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua] {
+                let appearance = try XCTUnwrap(NSAppearance(named: name))
+                XCTAssertGreaterThanOrEqual(contrastRatio(ink, on: fill, appearance: appearance), 4.5, "\(name) \(block.kind)")
+            }
+        }
+        // The host can downgrade requested high contrast. Check the actual swatches as well.
+        for dark in [false, true] {
+            let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
+            for swatch in [Theme.Variants.ink, Theme.Variants.highlightedLink] {
+                let color = swatch.resolve(isDark: dark, increasedContrast: true)
+                XCTAssertGreaterThanOrEqual(contrastRatio(color, on: Theme.NS.highlight, appearance: appearance), 4.5)
+            }
+        }
+        XCTAssertEqual(BlockTextConverter.blocks(from: text).blocks, blocks)
+    }
+
+    func testInactiveMessageCannotRunAnOldUndoAndANewFailureSurvives() throws {
+        var messages: [String] = [], priorities: [NSAccessibilityPriorityLevel] = []
+        services.announce = { messages.append($0); priorities.append($1) }
+        var runs = 0
+        services.notice("One item moved.", actionTitle: "Undo") { [unowned self] in
+            runs += 1
+            self.services.report(StorageError("denied", "Unable to restore this note."))
+        }
+        let undo = try XCTUnwrap(services.bannerAction)
+        undo()
+        XCTAssertEqual(services.banner?.isError, true)
+        XCTAssertEqual(services.banner?.message, "Unable to restore this note.")
+        undo()
+        XCTAssertEqual(runs, 1)
+        services.notice("A second note was moved.", actionTitle: "Undo") { runs += 1 }
+        let stale = try XCTUnwrap(services.bannerAction)
+        services.notice("Operation finished.")
+        stale()
+        XCTAssertEqual(services.banner?.message, "Operation finished.")
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(messages, ["One item moved. Undo", "Problem. Unable to restore this note.",
+                                  "A second note was moved. Undo", "Operation finished."])
+        XCTAssertEqual(priorities, [.medium, .high, .medium, .medium])
     }
 
     func testAttachmentRevisionIsTargetedAndOCRDoesNotResetEmbeds() throws {

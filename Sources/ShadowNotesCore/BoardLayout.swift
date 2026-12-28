@@ -323,19 +323,27 @@ public enum BoardOutline {
     }
 
     public static func markdown(title: String, doc: BoardDocument, itemTitle: (UUID) -> String? = { _ in nil }) -> String {
-        var lines = ["# " + (title.isEmpty ? "Untitled board" : title), ""]
+        outline(title: title, doc: doc, itemTitle: itemTitle, markdown: true)
+    }
+
+    public static func plainText(title: String, doc: BoardDocument, itemTitle: (UUID) -> String? = { _ in nil }) -> String {
+        outline(title: title, doc: doc, itemTitle: itemTitle, markdown: false)
+    }
+
+    private static func outline(title: String, doc: BoardDocument, itemTitle: (UUID) -> String?, markdown: Bool) -> String {
+        var lines = [(markdown ? "# " : "") + (title.isEmpty ? "Untitled board" : title), ""]
         let byID = Dictionary(uniqueKeysWithValues: doc.nodes.map { ($0.id, $0) })
         for row in rows(for: doc, itemTitle: itemTitle) {
             let pad = String(repeating: "    ", count: min(row.depth, 16))
-            var line = pad + "- "
-            if !row.edgeLabel.isEmpty { line += "*(\(row.edgeLabel))* " }
+            var line = pad + (markdown ? "- " : "• ")
+            if !row.edgeLabel.isEmpty { line += markdown ? "*(\(row.edgeLabel))* " : "(\(row.edgeLabel)) " }
             line += row.isReference ? "↩︎ see “\(row.title)”" : row.title
             lines.append(line)
             guard !row.isReference, let node = byID[row.nodeID] else { continue }
             let rest = node.text.split(separator: "\n", omittingEmptySubsequences: true).dropFirst()
             for extra in rest { lines.append(pad + "    " + extra) }
-            for entry in node.checklist { lines.append(pad + "    - [\(entry.done ? "x" : " ")] " + entry.text) }
-            if !node.url.isEmpty, node.kind == .link { lines.append(pad + "    <\(node.url)>") }
+            for entry in node.checklist { lines.append(pad + (markdown ? "    - " : "    ") + "[\(entry.done ? "x" : " ")] " + entry.text) }
+            if !node.url.isEmpty, node.kind == .link { lines.append(pad + "    " + (markdown ? "<\(node.url)>" : node.url)) }
         }
         return lines.joined(separator: "\n") + "\n"
     }

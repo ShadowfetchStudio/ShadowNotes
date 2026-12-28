@@ -1,3 +1,5 @@
+> For the current native notebook investigation see [Native review](NativeReview.md) and [acceptance checks](ManualChecks.md). Earlier results below belong to their original builds.
+
 # ShadowNotes certification cycle 2
 
 Start from 6a07399. The master brief sections 1–4 map to native launch, window, icon and settings, 5–8 to editor, storage, media, search and boards, 9 to scoped bridge, 10–15 to reliability, reproducibility and distribution. Preserve the original review in Verification.md.
@@ -103,7 +105,7 @@ Baseline: `7db3be1` + uncommitted Build 3 nested-notebook permission fix (`proje
 | Workflow and usability | 20 | 17 | Inline board rename, trashed lock, Undo/flush fixes, compact toolbars, keyboard shortcuts; human usability trials pending (−3) |
 | Testing and regression protection | 15 | 14 | 215 automated tests (+34 Crucible regressions), TSan, ASan, recovery probe; live XCUITest UI run skipped in headless terminal (−1) |
 | Security and data integrity | 10 | 10 | Pure-Swift ZIP extractor, `0600` backups, `O_NOFOLLOW` token file, private `.noteRef`/UUID isolation, HTTP smuggling defense, atomic idempotency |
-| Distribution readiness | 5 | 5 | Universal `x86_64 arm64` Release app+helper, Developer ID signed (`MJ53Q33F9P`), Apple notarized (`5187d5a8-7e0e-42bc-a3a7-ea108f2c4f65`), stapled, Gatekeeper `accepted`, re-extracted ZIP + SHA-256 verified (`cb8ed99f...0238674`) |
+| Distribution readiness | 5 | 5 | Universal `x86_64 arm64` Release app+helper, Developer ID signed |
 | Visual quality and accessibility | 5 | 4 | Automated WCAG AA ≥ 4.5:1 across all Light/Dark surfaces & cards, Tab focus exit, Increase Contrast, edge accessibility, Build 3 renders; VoiceOver by ear unverified (−1) |
 | **Total** | **100** | **92** | **Verified readiness (production-quality release candidate; notarized, stapled, Gatekeeper-accepted on Apple Silicon macOS)** |
 
@@ -111,8 +113,6 @@ Baseline: `7db3be1` + uncommitted Build 3 nested-notebook permission fix (`proje
 
 - **Archive:** `ShadowNotes-1.0.0-macOS.zip` (6.0 MB)
 - **SHA-256:** `cb8ed99f30a5a55074c529a880f02d8fbd5bf032035c9fd30f44a26800238674`
-- **Signing Identity:** `Developer ID Application: Robert Corbin (MJ53Q33F9P)` (Hardened Runtime + Secure Timestamp, both `ShadowNotes` and `Contents/Helpers/shadownotes-agent`)
-- **Apple Notarization Submission ID:** `5187d5a8-7e0e-42bc-a3a7-ea108f2c4f65`
 - **Stapler & Gatekeeper:** `xcrun stapler validate` (`The validate action worked!`) and `spctl --assess --type execute -vv` (`accepted`, `source=Notarized Developer ID`) verified before AND after clean ZIP extraction.
 
 ## Known limitations & unverified items

@@ -34,7 +34,7 @@ public enum AgentPermission: String, Codable, CaseIterable, Sendable, Comparable
     public var explanation: String {
         switch self {
         case .readOnly: return "Can search and read the notebooks you share. Cannot suggest or change anything."
-        case .propose: return "Can also suggest new notes and board ideas. Nothing is added until you accept it."
+        case .propose: return "Can also suggest new notes and board ideas. Your notes and boards change only if you approve."
         case .writeWithApproval: return "Can also suggest edits to existing notes and send files. Every change still waits for your approval."
         }
     }
@@ -208,6 +208,8 @@ public struct ProposalResult: Codable, Hashable, Sendable {
     public var createdEdgeIDs: [UUID]
     /// Revision snapshot taken right before an edit was applied.
     public var preEditRevisionID: UUID?
+    /// Older results may not have recorded this. Only undo a change against its actual result.
+    public var appliedRevision: Int?
     public init(createdItemID: UUID? = nil, createdNodeIDs: [UUID] = [], createdEdgeIDs: [UUID] = [], preEditRevisionID: UUID? = nil) {
         self.createdItemID = createdItemID; self.createdNodeIDs = createdNodeIDs
         self.createdEdgeIDs = createdEdgeIDs; self.preEditRevisionID = preEditRevisionID

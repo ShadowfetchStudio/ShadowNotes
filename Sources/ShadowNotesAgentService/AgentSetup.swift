@@ -218,7 +218,18 @@ public enum AgentSetup {
 
     static func serverName(_ clientName: String) -> String { "shadownotes" }
 
-    /// Setup text for a preset.
+    /// Render directly from the current credential choice. Never launch detection or
+    /// return a shell command containing a credential to the settings view.
+    public static func settingsSnippets(for client: AgentClient, token: String, useKeychain: Bool,
+                                        helperPath: String, socketPath: String? = nil) -> [Snippet] {
+        snippets(for: client.preset, token: useKeychain ? "" : token, helperPath: helperPath,
+                 clientName: client.name, keychainAccount: useKeychain ? client.id.uuidString : nil,
+                 socketPath: socketPath, grokCLIVerified: false)
+            .filter { useKeychain || $0.language != "bash" }
+    }
+
+    /// Raw setup formats for integrations. Without a Keychain account these can
+    /// contain the token, including in command text. Use settingsSnippets for UI.
     /// - Parameters:
     ///   - token: the connection token (shown once by the app).
     ///   - helperPath: absolute path of the bundled `shadownotes-agent`.
@@ -267,10 +278,10 @@ public enum AgentSetup {
                 Snippet(id: "grok-add", title: "Grok CLI — one command", language: "bash", text: grokAdd,
                         destinationHint: "Paste into Terminal. It adds ShadowNotes to ~/.grok/config.toml; then run grok mcp list-tools \(name) to check.",
                         verified: cliVerified, note: cliVerified ? "Tested with Grok CLI 1.0.116: the CLI started the helper, completed the MCP handshake and listed all 13 tools."
-                            : "Grok CLI supports this command, but the installed version has not been tested with ShadowNotes."),
+                            : "This setup is unverified. Check the connection after adding it."),
                 Snippet(id: "grok-toml", title: "Grok CLI — config file", language: "toml", text: toml,
-                        destinationHint: "Add to ~/.grok/config.toml (all projects) or .grok/config.toml inside one project.",
-                        verified: cliVerified, note: "Same result as the command above, if you prefer editing the file yourself."),
+                        destinationHint: "Add to your private ~/.grok/config.toml.",
+                        verified: cliVerified, note: "Keep this file private and out of version control."),
                 Snippet(id: "grokbot-json", title: "Grok Bot app", language: "json", text: mcpJSON,
                         destinationHint: "The Grok Bot app's MCP settings (an “mcpServers” JSON file; the app's Settings → MCP screen opens it).",
                         verified: false, note: "Not verified: the app's format was identified, but ShadowNotes has not completed a handshake with the app itself. The card shows Connected only when it really connects."),
@@ -283,7 +294,7 @@ public enum AgentSetup {
         case .muse:
             return [
                 Snippet(id: "muse-manual", title: "Muse — manual copy", language: "text",
-                        text: "Muse has no connector ShadowNotes can use.\n\n1. In a note or board, select what you want to share.\n2. Choose Send to an Agent → Muse → Copy.\n3. Paste into Muse.\n4. To bring an answer back, copy it and paste it into a note.\n\nNothing is sent anywhere until you paste it yourself.",
+                        text: "Muse has no connector ShadowNotes can use.\n\n1. In a note, choose Send to an Agent and pick an action.\n2. Review the preview, then choose Copy Packet.\n3. Paste into Muse.\n4. To bring an answer back, copy it and paste it into a note.\n\nNothing is sent anywhere until you paste it yourself.",
                         destinationHint: "No configuration needed.", verified: true,
                         note: "This is a copy-and-paste workflow, not a live connection, so this card never shows Connected."),
                 generic,
@@ -344,8 +355,8 @@ public enum ContextPacket {
         lines.append("## Returning your answer")
         if connected {
             lines.append(itemKind == .board
-                ? "If the ShadowNotes tools are available, send ideas with `shadownotes_propose_board_changes`\(itemID.map { " (boardId \($0.uuidString))" } ?? "") or a write-up with `shadownotes_propose_note`. The user reviews every suggestion before anything is saved."
-                : "If the ShadowNotes tools are available, send your result with `shadownotes_propose_note`, or suggest changes to this note with `shadownotes_propose_edit` after reading it with `shadownotes_get_note`. The user reviews every suggestion before anything is saved.")
+                ? "If the ShadowNotes tools are available, send ideas with `shadownotes_propose_board_changes`\(itemID.map { " (boardId \($0.uuidString))" } ?? "") or a write-up with `shadownotes_propose_note`. ShadowNotes saves suggestions for review. The user approves changes before they take effect."
+                : "If the ShadowNotes tools are available, send your result with `shadownotes_propose_note`, or suggest changes to this note with `shadownotes_propose_edit` after reading it with `shadownotes_get_note`. ShadowNotes saves suggestions for review. The user approves changes before they take effect.")
         } else {
             lines.append("Reply in Markdown. The user will paste your answer back into ShadowNotes.")
         }
@@ -357,6 +368,9 @@ public enum ContextPacket {
 /// The helper reads it with `shadownotes-agent --keychain <account>`; macOS asks the user to allow that the first time.
 public enum KeychainStore {
     public static let service = "studio.shadowfetch.shadownotes.agent"
+    // Scoped to one caller. A private file keychain can exercise the same
+    // SecItem code without changing the user's default or search list.
+    @TaskLocal static var location: SecKeychain?
 
     public struct KeychainError: Error, LocalizedError, Equatable {
         public var status: OSStatus
@@ -366,7 +380,10 @@ public enum KeychainStore {
     }
 
     private static func query(_ account: String, service: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        var result: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                     kSecAttrService as String: service, kSecAttrAccount as String: account]
+        if let location { result[kSecMatchSearchList as String] = [location] }
+        return result
     }
 
     public static func save(token: String, account: String, service: String = KeychainStore.service) throws {
@@ -380,6 +397,10 @@ public enum KeychainStore {
         if updated == errSecSuccess { return }
         guard updated == errSecItemNotFound else { throw KeychainError(status: updated) }
         var attributes = q
+        if let location {
+            attributes.removeValue(forKey: kSecMatchSearchList as String)
+            attributes[kSecUseKeychain as String] = location
+        }
         for (k, v) in updates { attributes[k] = v }
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError(status: status) }

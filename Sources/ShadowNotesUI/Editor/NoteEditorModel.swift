@@ -16,9 +16,12 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     public let noteID: UUID
     public let services: AppServices
     public let textView: NoteTextView
+    let voiceRecorder: VoiceRecorder
     @Published public var title: String = "" { didSet { if title != oldValue, !isLoading { markDirty(); textView.relayoutHeader() } } }
     @Published public var item: ItemSummary?
-    @Published public var saveState: SaveState = .saved
+    @Published public private(set) var saveState: SaveState = .saved {
+        didSet { if oldValue != saveState { services.retainUntilSaved(self) } }
+    }
     @Published public var selectionTick = 0
     /// Bumped to ask the header to take keyboard focus in the title field.
     @Published public var titleFocusRequest = 0
@@ -27,6 +30,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     private let token = "editor-" + UUID().uuidString
     private var isLoading = false
+    private var unacknowledgedMemos: [UUID: URL] = [:]
     private var dirty = false
     var isUnmounted = false
     // A write's result becomes visible after its queue barrier or main-queue completion.
@@ -41,16 +45,23 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     private var observers: [NSObjectProtocol] = []
     private var embedModels: [UUID: EmbedModel] = [:]
     private static let saveQueue = DispatchQueue(label: "shadownotes.autosave", qos: .userInitiated)
-    private static var restore: [UUID: (selection: NSRange, scroll: CGFloat)] = [:]
+    private struct WritingPosition: Codable, Equatable {
+        let selection: NSRange
+        let scroll: CGFloat
+    }
+    private var lastPosition: WritingPosition?
+    private var positionKey: String { "writingPosition:" + noteID.uuidString }
 
     public init(noteID: UUID, services: AppServices) {
         self.noteID = noteID
         self.services = services
+        voiceRecorder = VoiceRecorder(directory: services.pendingMemos)
         textView = NoteTextView.make()
         textView.host = self
         textView.scale = CGFloat(Preferences.textScale)
         textView.isExpandedWidth = Preferences.expandedNoteWidth
         load()
+        services.register(self)
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: Store.didChangeNotification, object: services.store, queue: .main) { [weak self] note in
             guard let change = note.userInfo?["change"] as? StoreChange else { return }
@@ -83,7 +94,16 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     private func load(keepSelection: Bool = false) {
         isLoading = true
         defer { isLoading = false }
-        guard let note = try? services.store.note(noteID) else { missing = true; return }
+        let note: NoteContent
+        do { note = try services.store.note(noteID) }
+        catch {
+            missing = true
+            textView.isEditable = false
+            services.report(error)
+            return
+        }
+        missing = false
+        textView.isEditable = note.item.trashedAt == nil
         let selection = textView.selectedRange()
         baseRevision = note.item.revision
         item = note.item
@@ -92,12 +112,12 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         textView.setBlocks(note.blocks)
         wordCount = Self.countWords(note.blocks)
         if keepSelection {
-            let length = textView.textStorage?.length ?? 0
-            textView.setSelectedRange(NSRange(location: min(selection.location, length), length: 0))
-        } else if let saved = Self.restore[noteID] {
-            let length = textView.textStorage?.length ?? 0
-            textView.setSelectedRange(NSRange(location: min(saved.selection.location, length), length: 0))
-            textView.initialScrollOffset = saved.scroll
+            restoreSelection(selection)
+        } else if let raw = services.store.meta(positionKey),
+                  let saved = try? JSONDecoder().decode(WritingPosition.self, from: Data(raw.utf8)) {
+            lastPosition = saved
+            restoreSelection(saved.selection)
+            textView.initialScrollOffset = max(0, saved.scroll)
         }
         services.store.markOpened(noteID)
     }
@@ -107,13 +127,31 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     }
 
     public func rememberPosition() {
-        Self.restore[noteID] = (textView.selectedRange(), textView.enclosingScrollView?.contentView.bounds.origin.y ?? 0)
+        guard !missing, !textView.hasMarkedText() else { return }
+        let position = WritingPosition(selection: textView.selectedRange(),
+                                       scroll: textView.enclosingScrollView?.contentView.bounds.origin.y ?? lastPosition?.scroll ?? 0)
+        guard position != lastPosition, let data = try? JSONEncoder().encode(position) else { return }
+        services.store.setMeta(positionKey, String(decoding: data, as: UTF8.self))
+        lastPosition = position
+    }
+
+    private func restoreSelection(_ range: NSRange) {
+        let text = textView.string as NSString
+        let start = max(0, min(range.location, max(0, text.length - 1)))
+        let count = max(0, min(range.length, text.length - start))
+        if count > 0 {
+            textView.setSelectedRange(text.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: count)))
+        } else {
+            let caret = start < text.length ? text.rangeOfComposedCharacterSequence(at: start).location : start
+            textView.setSelectedRange(NSRange(location: caret, length: 0))
+        }
     }
 
     private func storeChanged(_ change: StoreChange) {
-        guard change.itemIDs.contains(noteID) || change.scopes.contains(.tags) else { return }
+        guard change.itemIDs.contains(noteID) || change.scopes.contains(.tags) || change.scopes.contains(.notebooks) else { return }
         guard !dirty, pendingWrite == nil else { return }
-        guard let fresh = services.store.item(noteID) else { missing = true; return }
+        guard let fresh = services.store.item(noteID) else { missing = true; textView.isEditable = false; return }
+        textView.isEditable = fresh.trashedAt == nil
         if fresh.revision != baseRevision {
             load(keepSelection: true)
         } else {
@@ -133,7 +171,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.checkpointWork = nil
-                guard self.dirty, !self.missing else { return }
+                guard self.dirty, !self.missing, !self.textView.hasMarkedText() else { return }
                 let content = self.snapshot(), store = self.services.store, session = self.draftSession, id = self.noteID
                 Self.saveQueue.async { [weak self] in
                     do {
@@ -160,7 +198,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     /// Debounced autosave: content is captured on the main thread, written on a background queue.
     public func save() {
         saveWork?.cancel(); saveWork = nil
-        guard dirty, !missing else { return }
+        guard dirty, !missing, !textView.hasMarkedText() else { return }
         guard pendingWrite == nil else { return }
         dirty = false
         saveState = .saving
@@ -188,6 +226,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
             item = saved
             baseRevision = saved.revision
             saveState = dirty ? .editing : .saved
+            acknowledgeMemos()
             if !dirty, let current = services.store.item(noteID), current.revision != baseRevision {
                 load(keepSelection: true)
             }
@@ -222,6 +261,8 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     /// Writes pending edits immediately (switching notes, quitting, before applying an agent change).
     public func flush() {
+        guard !textView.hasMarkedText() else { return }
+        textView.finishDeferredInsertions()
         saveWork?.cancel(); saveWork = nil
         checkpointWork?.cancel(); checkpointWork = nil
         rememberPosition()
@@ -238,6 +279,7 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
             baseRevision = saved.revision
             dirty = false
             saveState = .saved
+            acknowledgeMemos()
         } catch {
             handleWriteFailure(error)
         }
@@ -260,9 +302,14 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
     }
 
     public func importImageData(_ data: Data, suggestedName: String) -> ContentBlock? {
-        guard let a = services.importData(data, filename: suggestedName) else { return nil }
-        if let rep = NSBitmapImageRep(data: data) { services.store.updateAttachmentMetadata(a.id, pixelWidth: rep.pixelsWide, pixelHeight: rep.pixelsHigh, duration: nil) }
-        return ContentBlock(kind: a.category.blockKind, attachmentID: a.id)
+        guard let image = services.pastedImage(data, filename: suggestedName) else { return nil }
+        return ContentBlock(kind: image.category.blockKind, attachmentID: image.id)
+    }
+
+    func pasteLargeBitmap(_ bytes: Data, filename: String) {
+        insertAttachments(near: textView.importAnchor(), name: "Paste Image", memo: nil) { [services] in
+            await services.largePastedImage(bytes, filename: filename)
+        }
     }
 
     public func aspect(forAttachment id: UUID) -> CGFloat? {
@@ -283,80 +330,111 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
 
     // MARK: Commands
 
-    /// Persists imported blocks directly into `Store` when the user navigated away from this note before an async import finished.
-    static func appendBlocksDirectly(_ blocks: [ContentBlock], to noteID: UUID, in services: AppServices) {
-        guard !blocks.isEmpty else { return }
-        do {
-            let note = try services.store.note(noteID)
-            guard note.item.trashedAt == nil else { return }
-            _ = try services.store.saveNote(noteID, title: note.item.title, blocks: note.blocks + blocks, expectedRevision: note.item.revision)
-        } catch {
-            services.report(error)
-        }
-    }
+    public func attachMedia() { chooseFiles(mediaOnly: true) }
+    public func attachFiles() { chooseFiles(mediaOnly: false) }
 
-    public func attachMedia() {
-        guard item?.trashedAt == nil else { return }
+    private func chooseFiles(mediaOnly: Bool) {
+        guard item?.trashedAt == nil, textView.isEditable else { return }
         let panel = NSOpenPanel()
+        services.preparePanel(panel)
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.image, .movie, .mpeg4Movie, .quickTimeMovie, .svg, .pdf, .audio]
-        panel.message = "Choose graphics, 4K videos, photos, audio, or PDFs to embed in this note."
-        panel.prompt = "Insert"
+        panel.canChooseDirectories = !mediaOnly
+        if mediaOnly {
+            panel.allowedContentTypes = [.image, .movie, .mpeg4Movie, .quickTimeMovie, .svg, .pdf, .audio]
+        }
+        panel.message = mediaOnly ? "Choose photos, graphics, videos, audio or PDFs to insert." : "Choose files or folders to add to this note."
+        panel.prompt = mediaOnly ? "Insert" : "Add"
         let mode = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
         mode.addItems(withTitles: ["Copy into notebook (portable)", "Link to original (saves space)"])
         mode.selectItem(at: Preferences.importMode == .copy ? 0 : 1)
+        mode.setAccessibilityLabel("Attachment storage")
         let label = NSTextField(labelWithString: "When inserting:")
         let stack = NSStackView(views: [label, mode])
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
         panel.accessoryView = stack
         panel.isAccessoryViewDisclosed = true
         guard panel.runModal() == .OK else { return }
-        let chosen: ImportMode = mode.indexOfSelectedItem == 0 ? .copy : .link
-        let anchor = textView.selectedRange().location
-        let targetNoteID = noteID
-        let services = self.services
-        Task { @MainActor [weak self] in
-            let attachments = await services.importFiles(panel.urls, mode: chosen)
-            let blocks = attachments.map { ContentBlock(kind: $0.category.blockKind, attachmentID: $0.id) }
-            guard !blocks.isEmpty else { return }
-            if let self, !self.isUnmounted, self.textView.window != nil {
-                self.textView.insertBlocks(blocks, at: min(anchor, self.textView.textStorage?.length ?? 0), actionName: "Insert Media")
-            } else {
-                Self.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
+        addFiles(panel.urls, near: textView.importAnchor(), name: mediaOnly ? "Insert Media" : "Add Files",
+                 mode: mode.indexOfSelectedItem == 0 ? .copy : .link)
+    }
+
+    /// All entry points use the same stable target. Never redirect a slow
+    /// import to whichever note happens to be selected when the copy ends.
+    @discardableResult
+    func addFiles(_ urls: [URL], near anchor: NoteTextView.ImportAnchor, name: String,
+                  mode: ImportMode? = nil, memo: URL? = nil) -> Task<Void, Never> {
+        insertAttachments(near: anchor, name: name, memo: memo) { [services] in
+            await services.importFiles(urls, mode: mode)
+        }
+    }
+
+    @discardableResult
+    private func insertAttachments(near anchor: NoteTextView.ImportAnchor, name: String, memo: URL?,
+                                   load: @escaping @MainActor () async -> [Attachment]) -> Task<Void, Never> {
+        let services = services, id = noteID
+        let ticket = services.beginInsertion()
+        return Task { @MainActor [weak self] in
+            let attachments = await load()
+            let blocks = attachments.map { ContentBlock(kind: memo == nil ? $0.category.blockKind : .audio, attachmentID: $0.id) }
+            let complete: (Bool) -> Void = { saved in
+                services.finishInsertion(ticket)
+                if let memo { services.finishMemo(memo, saved: saved) }
+            }
+            guard !blocks.isEmpty else { complete(false); return }
+            let editor = self.flatMap { $0.isUnmounted ? nil : $0 } ?? services.mountedEditor(for: id)
+            if let editor {
+                editor.textView.insertImported(blocks, near: anchor, name: name) { [weak editor] inserted in
+                    guard inserted, let editor else {
+                        services.discardUnusedImports(attachments)
+                        if services.banner?.isError != true {
+                            services.notice("The note is no longer editable. Your original files are unchanged.")
+                        }
+                        complete(false)
+                        return
+                    }
+                    editor.flush()
+                    if let memo, let attachment = blocks.first?.attachmentID {
+                        let saved = editor.saveState == .saved && editor.saveIncludes(blocks)
+                        if !saved { editor.unacknowledgedMemos[attachment] = memo }
+                        complete(saved)
+                    } else { complete(editor.saveState == .saved) }
+                }
+                return
+            }
+            do {
+                let note = try services.store.note(id)
+                guard note.item.trashedAt == nil else {
+                    services.discardUnusedImports(attachments)
+                    services.notice("The note was moved to Trash before the files could be added.")
+                    complete(false)
+                    return
+                }
+                var content = note.blocks
+                if let key = anchor.blockID, let index = content.firstIndex(where: { $0.id.uuidString == key }) {
+                    if content[index].kind.isText && content[index].plainText.isEmpty {
+                        content.replaceSubrange(index...index, with: blocks)
+                    } else { content.insert(contentsOf: blocks, at: anchor.atStart ? index : index + 1) }
+                } else { content.append(contentsOf: blocks) }
+                _ = try services.store.saveNote(id, blocks: content, expectedRevision: note.item.revision)
+                complete(true)
+            } catch {
+                services.discardUnusedImports(attachments)
+                services.report(error)
+                complete(false)
             }
         }
     }
 
-    public func attachFiles() {
-        guard item?.trashedAt == nil else { return }
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = true
-        panel.message = "Choose files or folders to add to this note."
-        panel.prompt = "Add"
-        let mode = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
-        mode.addItems(withTitles: ["Copy into notebook (portable)", "Link to original (saves space)"])
-        mode.selectItem(at: Preferences.importMode == .copy ? 0 : 1)
-        let label = NSTextField(labelWithString: "When adding:")
-        let stack = NSStackView(views: [label, mode])
-        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        panel.accessoryView = stack
-        panel.isAccessoryViewDisclosed = true
-        guard panel.runModal() == .OK else { return }
-        let chosen: ImportMode = mode.indexOfSelectedItem == 0 ? .copy : .link
-        let anchor = textView.selectedRange().location
-        let targetNoteID = noteID
-        let services = self.services
-        Task { @MainActor [weak self] in
-            let attachments = await services.importFiles(panel.urls, mode: chosen)
-            let blocks = attachments.map { ContentBlock(kind: $0.category.blockKind, attachmentID: $0.id) }
-            guard !blocks.isEmpty else { return }
-            if let self, !self.isUnmounted, self.textView.window != nil {
-                self.textView.insertBlocks(blocks, at: min(anchor, self.textView.textStorage?.length ?? 0), actionName: "Add Files")
-            } else {
-                Self.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
-            }
+    private func saveIncludes(_ blocks: [ContentBlock]) -> Bool {
+        guard let saved = try? services.store.note(noteID) else { return false }
+        let ids = Set(saved.blocks.compactMap(\.attachmentID))
+        return blocks.allSatisfy { block in block.attachmentID.map { ids.contains($0) } ?? false }
+    }
+
+    private func acknowledgeMemos() {
+        guard !unacknowledgedMemos.isEmpty, let saved = try? services.store.note(noteID) else { return }
+        for id in saved.blocks.compactMap(\.attachmentID) {
+            if let file = unacknowledgedMemos.removeValue(forKey: id) { services.finishMemo(file, saved: true) }
         }
     }
 
@@ -378,10 +456,35 @@ public final class NoteEditorModel: ObservableObject, NoteTextViewHost {
         textView.insertBlocks([ContentBlock(kind: .link, url: safe), ContentBlock(kind: .paragraph)], actionName: "Insert Link Card")
     }
 
+    func removeTag(_ tag: String) {
+        // The chip can predate a refresh. Remove only the tag the writer clicked.
+        guard let tags = item?.tags, tags.contains(tag) else { return }
+        setTags(tags.filter { $0 != tag })
+    }
+
     public func setTags(_ tags: [String]) {
-        guard item?.trashedAt == nil else { return }
-        do { try services.store.setTags(tags, for: noteID); item = services.store.item(noteID) } catch { services.report(error) }
-        textView.relayoutHeader()
+        _ = writeTags(tags)
+    }
+
+    func commitTagEntry(_ entry: inout String) -> Bool {
+        let parts = entry.split(whereSeparator: { $0 == "," || $0.isWhitespace }).map(String.init)
+        guard parts.isEmpty || writeTags((item?.tags ?? []) + parts) else { return false }
+        entry = ""
+        return true
+    }
+
+    private func writeTags(_ tags: [String]) -> Bool {
+        guard let item, item.trashedAt == nil, !missing else { return false }
+        do {
+            for tag in tags { try Validation.validateTagEntry(tag) }
+            try services.store.setTags(tags, for: noteID, replacing: item.tags)
+            self.item = services.store.item(noteID)
+            textView.relayoutHeader()
+            return true
+        } catch {
+            services.report(error)
+            return false
+        }
     }
 
     /// Text of the current selection (or the whole note) for sending to an agent or copying.
@@ -405,87 +508,3 @@ public extension Notification.Name {
     static let textScaleDidChange = Notification.Name("ShadowNotesTextScaleDidChange")
     static let noteWidthDidChange = Notification.Name("ShadowNotesNoteWidthDidChange")
 }
-
-/// Records a voice memo to a temporary file. The microphone is requested only when the user starts recording.
-@MainActor
-final class VoiceRecorder: NSObject, ObservableObject {
-    @Published var isRecording = false
-    @Published var elapsed: TimeInterval = 0
-    @Published var denied = false
-    @Published var errorMessage: String?
-
-    private final class Resources {
-        var recorder: AVAudioRecorder?
-        var timer: Timer?
-        var url: URL?
-        deinit {
-            timer?.invalidate()
-            recorder?.stop()
-            if let url { try? FileManager.default.removeItem(at: url) }
-        }
-    }
-    private let resources = Resources()
-
-    func refreshPermission() {
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        denied = (status == .denied || status == .restricted)
-        if !denied { errorMessage = nil }
-    }
-
-    func start() {
-        errorMessage = nil
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            denied = false
-            begin()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                Task { @MainActor in
-                    if granted { self.denied = false; self.begin() } else { self.denied = true }
-                }
-            }
-        default:
-            denied = true
-        }
-    }
-
-    private func begin() {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Voice Memo \(Self.stamp()).m4a")
-        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44_100, AVNumberOfChannelsKey: 1, AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue]
-        do {
-            let r = try AVAudioRecorder(url: url, settings: settings)
-            guard r.record() else {
-                try? FileManager.default.removeItem(at: url)
-                errorMessage = "Could not start recording. Check that a microphone is connected and try again."
-                return
-            }
-            resources.recorder = r; resources.url = url; isRecording = true; elapsed = 0
-            resources.timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.elapsed = self?.resources.recorder?.currentTime ?? 0 }
-            }
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            errorMessage = "Could not start recording: \(error.localizedDescription)"
-        }
-    }
-
-    /// Stops and returns the recorded file, or nil when nothing usable was recorded.
-    func stop() -> URL? {
-        resources.timer?.invalidate(); resources.timer = nil
-        resources.recorder?.stop(); resources.recorder = nil
-        isRecording = false
-        let url = resources.url
-        resources.url = nil
-        guard let url, elapsed > 0.3 else { if let url { try? FileManager.default.removeItem(at: url) }; return nil }
-        return url
-    }
-
-    func cancel() { if let u = stop() { try? FileManager.default.removeItem(at: u) } }
-
-    static func stamp() -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return f.string(from: Date())
-    }
-}
-
-import AVFoundation

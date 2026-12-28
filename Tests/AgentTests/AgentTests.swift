@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import ShadowNotesCore
 @testable import ShadowNotesStorage
 @testable import ShadowNotesAgentService
@@ -19,7 +20,8 @@ class AgentTestCase: XCTestCase {
     override func setUpWithError() throws {
         signal(SIGPIPE, SIG_IGN)   // A helper that exits early must fail an assertion, not kill the test runner.
         // Unix socket paths are limited to 103 bytes, so the fixture lives under a short private directory.
-        root = URL(fileURLWithPath: "/tmp/snt-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        let parent = ProcessInfo.processInfo.environment["SHADOWNOTES_TEST_TMP"] ?? "/tmp"
+        root = URL(fileURLWithPath: parent, isDirectory: true).appendingPathComponent("snt-" + UUID().uuidString.prefix(8).lowercased())
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         store = try Store(root: workspace)
         service = AgentService(store: store, appVersion: "test")
@@ -616,6 +618,22 @@ final class AgentServiceTests: AgentTestCase {
     }
 
     func testKeychainRoundTripWhenAvailable() throws {
+        let file = root.appendingPathComponent("isolated-\(UUID().uuidString).keychain")
+        let secret = Data(UUID().uuidString.utf8)
+        var keychain: SecKeychain?
+        let status = secret.withUnsafeBytes { bytes in
+            SecKeychainCreate(file.path, UInt32(bytes.count), bytes.baseAddress, false, nil, &keychain)
+        }
+        guard status == errSecSuccess, let keychain else {
+            throw XCTSkip("An isolated Keychain could not be created (\(status)).")
+        }
+        defer { XCTAssertEqual(SecKeychainDelete(keychain), errSecSuccess) }
+        try KeychainStore.$location.withValue(keychain) {
+            try checkKeychainRoundTrip()
+        }
+    }
+
+    private func checkKeychainRoundTrip() throws {
         let service = "studio.shadowfetch.shadownotes.agent.tests", account = "test-" + UUID().uuidString
         do { try KeychainStore.save(token: "sn1_keychain_test", account: account, service: service) }
         catch { throw XCTSkip("Keychain not writable in this environment: \(error.localizedDescription)") }
@@ -631,6 +649,41 @@ final class AgentServiceTests: AgentTestCase {
 // MARK: - Socket bridge
 
 final class BridgeSocketTests: AgentTestCase {
+    func testBridgeWaitsBetweenRequestsOnOneConnection() throws {
+        let bridge = AgentBridge(store: store, appVersion: "test")
+        try bridge.start()
+        defer { bridge.stop() }
+        let (_, token) = try makeClient(.readOnly)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return XCTFail("Could not open the fixture socket") }
+        defer { close(fd) }
+        UnixSocket.setTimeouts(fd, seconds: 5)
+        var address = try UnixSocket.address(bridge.socketPath)
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(connected, 0)
+        var carry = Data()
+        for id in ["connected", "following"] {
+            let request = AgentRequest(id: id, token: token, tool: "shadownotes_list_notebooks")
+            let bytes = try JSONValue.wireEncoder.encode(request) + Data([10])
+            guard UnixSocket.writeAll(fd, bytes) else { return XCTFail("Bridge closed before \(id) request") }
+            guard case .line(let line) = UnixSocket.readLine(fd, carry: &carry, maxBytes: 64_000) else {
+                return XCTFail("No response to \(id) request")
+            }
+            let reply = try JSONValue.wireDecoder.decode(AgentResponse.self, from: line)
+            XCTAssertTrue(reply.ok)
+            XCTAssertEqual(reply.id, id)
+            XCTAssertEqual(reply.result?["notebooks"]?.arrayValue?.count, 1)
+            // Give the server a chance to read again while there is no new request.
+            // The stream must stay open but have no additional data or reply.
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(poll(&descriptor, 1, 80), 0, "Unexpected data or EOF between JSON lines")
+        }
+    }
+
     func testSocketIsPrivateAndSpeaksLineDelimitedJSON() throws {
         let bridge = AgentBridge(store: store, appVersion: "test")
         try bridge.start(); defer { bridge.stop() }
@@ -817,6 +870,30 @@ final class HelperProcessTests: AgentTestCase {
         }
     }
 
+    func testMCPHandshakeIsOrderedBeforeNextMessageAndEOF() throws {
+        let bridge = AgentBridge(store: store, appVersion: "test")
+        try bridge.start()
+        defer { bridge.stop() }
+        let (client, token) = try makeClient(.readOnly)
+        let mcp = try MCPSession(helper: helper, token: token, socket: bridge.socketPath)
+        for i in 1...4 {
+            let identity = "handshake-\(i)"
+            let info: JSONValue = ["name": .string(identity), "version": "1"]
+            let hello = mcp.request("initialize", ["protocolVersion": "2025-06-18", "capabilities": [:], "clientInfo": info])
+            XCTAssertEqual(hello?["result"]?["protocolVersion"]?.stringValue, "2025-06-18")
+            if i < 4 {
+                XCTAssertEqual(mcp.request("ping")?["result"], JSONValue.object([:]))
+            } else {
+                mcp.close()
+            }
+            let record = store.agentClient(client.id)
+            XCTAssertNotNil(record?.lastHandshakeAt)
+            XCTAssertTrue(record?.lastClientInfo?.hasPrefix(identity + " ") == true, "Handshake \(i) was skipped or reordered")
+            XCTAssertEqual(record?.connectionState(), .setupNeeded)
+        }
+        XCTAssertEqual(store.agentActivity(clientID: client.id).filter { $0.tool == "shadownotes_status" }.count, 4)
+    }
+
     func testMCPHandshakeToolsAndCallsAcrossBridgeRestart() throws {
         let bridge = AgentBridge(store: store, appVersion: "test")
         try bridge.start(); defer { bridge.stop() }
@@ -907,6 +984,7 @@ final class HelperProcessTests: AgentTestCase {
         let list = mcp.request("tools/list", ["_meta": meta])?["result"]
         XCTAssertEqual(list?["tools"]?.arrayValue?.count, 13); XCTAssertEqual(list?["resultType"]?.stringValue, "complete")
         let call = mcp.request("tools/call", ["name": "shadownotes_list_notebooks", "arguments": [:], "_meta": meta])?["result"]
+        XCTAssertEqual(call?["isError"]?.boolValue, false, call?["structuredContent"]?["error"]?["code"]?.stringValue ?? "Missing result")
         XCTAssertEqual(call?["structuredContent"]?["notebooks"]?.arrayValue?.count, 1); XCTAssertEqual(call?["resultType"]?.stringValue, "complete")
 
         let unsupported = mcp.request("tools/list", ["_meta": ["io.modelcontextprotocol/protocolVersion": "1900-01-01"]])?["error"]

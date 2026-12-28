@@ -92,6 +92,25 @@ final class BoardViewportState: ObservableObject {
     var viewSize: CGSize = .zero
 }
 
+/// Interrupted in-place edits use the same private recovery path as a note.
+struct BoardTextDraft {
+    let id: UUID
+    let boardID: UUID
+    let title: String
+    let text: String
+
+    var blocks: [ContentBlock] {
+        var remaining = text[...]
+        var result = [ContentBlock]()
+        repeat {
+            let part = remaining.prefix(Limits.maxBlockTextLength)
+            result.append(ContentBlock(.paragraph, String(part)))
+            remaining = remaining[part.endIndex...]
+        } while !remaining.isEmpty
+        return result
+    }
+}
+
 @MainActor
 final class BoardModel: ObservableObject {
     let boardID: UUID
@@ -105,8 +124,23 @@ final class BoardModel: ObservableObject {
     @Published private(set) var document = BoardDocument()
     @Published private(set) var item: ItemSummary?
     @Published private(set) var outlineRows: [BoardOutlineRow] = []
-    @Published var selection: Set<UUID> = [] { didSet { if selection != oldValue { selectionOrder = selectionOrder.filter(selection.contains) + selection.filter { !selectionOrder.contains($0) }; canvas?.selectionChanged() } } }
-    @Published var selectedEdges: Set<UUID> = [] { didSet { if selectedEdges != oldValue { canvas?.needsDisplay = true } } }
+    private var updatingSelection = false
+    @Published var selection: Set<UUID> = [] {
+        didSet {
+            guard selection != oldValue else { return }
+            selectionOrder = selectionOrder.filter(selection.contains)
+            let added = selection.subtracting(oldValue)
+            if added.count == 1 { selectionOrder.append(contentsOf: added) }
+            else if !added.isEmpty { selectionOrder.append(contentsOf: readingOrder.map(\.id).filter(added.contains)) }
+            if !updatingSelection { canvas?.selectionChanged() }
+        }
+    }
+    var readingOrder: [BoardNode] {
+        document.nodes.sorted { ($0.y, $0.x, $0.z, $0.id.uuidString) < ($1.y, $1.x, $1.z, $1.id.uuidString) }
+    }
+    @Published var selectedEdges: Set<UUID> = [] {
+        didSet { if !updatingSelection && selectedEdges != oldValue { canvas?.selectionChanged() } }
+    }
     @Published var loadError: String?
     @Published var titleFocusRequest = 0
     @Published var showOutline = UserDefaults.standard.bool(forKey: "boardShowOutline") { didSet { UserDefaults.standard.set(showOutline, forKey: "boardShowOutline") } }
@@ -115,6 +149,7 @@ final class BoardModel: ObservableObject {
     @Published var snapToGrid = UserDefaults.standard.bool(forKey: "boardSnap") { didSet { UserDefaults.standard.set(snapToGrid, forKey: "boardSnap") } }
 
     private var _camera = BoardCamera()
+    private var savedViewport = BoardViewport()
     private var viewportPublishScheduled = false
 
     var camera: BoardCamera {
@@ -147,10 +182,12 @@ final class BoardModel: ObservableObject {
     var isReadOnly: Bool { item?.trashedAt != nil }
 
     weak var canvas: BoardCanvasNSView?
+    var needsCanvasFocus = false
     private(set) var selectionOrder: [UUID] = []
     /// True while a drag or in-place edit is running; external reloads wait until it ends.
     var isInteracting = false { didSet { if !isInteracting, needsReload { needsReload = false; reloadFromStore() } } }
     private var needsReload = false
+    private var restoreViewport = false
     private var didInitialFit = false
     private var needsInitialFit = false
     private var viewportSave: DispatchWorkItem?
@@ -184,7 +221,12 @@ final class BoardModel: ObservableObject {
     // MARK: Loading and syncing
 
     private func rebuildOutline() {
-        outlineRows = BoardOutline.rows(for: document, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle })
+        outlineRows = BoardOutline.rows(for: document, itemTitle: linkedTitle)
+    }
+
+    func linkedTitle(_ id: UUID) -> String? {
+        guard let target = lookupItem(id), target.trashedAt == nil else { return "Note unavailable" }
+        return target.displayTitle
     }
 
     private func load() {
@@ -192,7 +234,8 @@ final class BoardModel: ObservableObject {
             let content = try store.board(boardID)
             document = content.document
             item = content.item
-            _camera = BoardCamera(content.document.viewport)
+            savedViewport = content.document.viewport
+            _camera = BoardCamera(savedViewport)
             viewportState.camera = _camera
             needsInitialFit = content.document.viewport == BoardViewport()
             loadError = nil
@@ -212,22 +255,46 @@ final class BoardModel: ObservableObject {
             attachmentCache.removeAll()
             requestedThumbnails.removeAll()
         }
-        if change.itemIDs.contains(boardID) {
-            item = store.item(boardID) ?? item
-            // Anything not written by this view (an accepted agent proposal, a restore, another window) is reloaded.
-            if change.scopes.contains(.content), !(change.sources.subtracting([sourceToken]).isEmpty) {
+        if change.itemIDs.contains(boardID) || change.itemIDs.isEmpty {
+            // A metadata notification can be coalesced with another writer's
+            // edit. Never advance the revision without the matching document.
+            let current = store.item(boardID)
+            if current?.revision != item?.revision {
+                // Notifications can combine this restore with ordinary edits.
+                // Remember the restore even if an interaction defers the reload.
+                if change.sources.contains("archiveRestore") { restoreViewport = true }
                 if isInteracting { needsReload = true } else { reloadFromStore() }
-            }
-        } else if change.scopes.contains(.items) && document.nodes.contains(where: { $0.kind == .noteRef }) {
+            } else { item = current }
+        }
+        if change.scopes.contains(.items) && document.nodes.contains(where: { $0.kind == .noteRef }) {
             rebuildOutline()
         }
         canvas?.needsDisplay = true
     }
 
     func reloadFromStore() {
-        guard let content = try? store.board(boardID) else { return }
-        document.nodes = content.document.nodes
-        document.edges = content.document.edges
+        guard let content = try? store.board(boardID) else {
+            loadError = "This board is no longer available. Check the library and try reopening it."
+            return
+        }
+        // A local inverse must never put a previous writer's content back.
+        if Set(content.document.nodes) != Set(document.nodes) || Set(content.document.edges) != Set(document.edges) {
+            undoManager.removeAllActions()
+        }
+        loadError = nil
+        document = content.document
+        // A replacement can change the framing even with identical cards.
+        // Preserve a pending local pan on unrelated metadata updates.
+        if restoreViewport || savedViewport != document.viewport {
+            restoreViewport = false
+            viewportSave?.cancel()
+            viewportSave = nil
+            savedViewport = document.viewport
+            needsInitialFit = savedViewport == BoardViewport()
+            _camera = BoardCamera(savedViewport)
+            viewportState.camera = _camera
+            canvas?.cameraChanged()
+        }
         item = content.item
         pruneSelection()
         rebuildOutline()
@@ -240,7 +307,15 @@ final class BoardModel: ObservableObject {
         if !didInitialFit, size.width > 50, size.height > 50 {
             didInitialFit = true
             if needsInitialFit {
-                if document.nodes.isEmpty { var c = BoardCamera(); c.center(on: .zero, viewSize: size); camera = c } else { zoomToFit() }
+                zoomToFit()
+                // In a narrow split the whole map can fit only by hiding all text.
+                // Start on the first outline card. Explicit Fit and saved views stay unchanged.
+                if size.width < 560, camera.zoom < 0.4, !document.edges.isEmpty,
+                   let id = outlineRows.first?.nodeID, let root = node(id), root.kind == .text {
+                    var initial = BoardCamera(zoom: min(1, max(0.8, (size.width - 16) / root.width)))
+                    initial.center(on: CGPoint(x: root.centerX, y: root.centerY), viewSize: size)
+                    camera = initial
+                }
             }
         }
     }
@@ -248,10 +323,7 @@ final class BoardModel: ObservableObject {
     private func cameraChanged() {
         canvas?.cameraChanged()
         viewportSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.store.saveViewport(self.camera.viewport, for: self.boardID)
-        }
+        let work = DispatchWorkItem { [weak self] in self?.flushViewport() }
         viewportSave = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
@@ -259,10 +331,16 @@ final class BoardModel: ObservableObject {
     func flushViewport() {
         viewportSave?.cancel()
         viewportSave = nil
-        store.saveViewport(camera.viewport, for: boardID)
+        // A restore can commit between the pan and its delayed save, before
+        // this window receives the change notification.
+        guard let revision = item?.revision, savedViewport != camera.viewport else { return }
+        if store.saveViewport(camera.viewport, for: boardID, expectedRevision: revision) {
+            savedViewport = camera.viewport
+        }
     }
 
     func flush() {
+        canvas?.cancelDrag()
         canvas?.endEditing()
         flushViewport()
         if let work = indexFlushWork {
@@ -282,15 +360,17 @@ final class BoardModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
-    func rename(to rawTitle: String) {
+    func rename(to rawTitle: String, expectedRevision: Int? = nil) {
         guard !isReadOnly else { return }
-        let clean = Validation.cleanTitle(rawTitle)
-        guard clean != (item?.title ?? "") else { return }
         do {
-            try store.renameItem(boardID, to: clean, source: sourceToken)
-            item = store.item(boardID)
+            let clean = try Validation.validatedTitle(rawTitle)
+            guard clean != (item?.title ?? "") else { return }
+            try store.renameItem(boardID, to: clean, expectedRevision: expectedRevision ?? item?.revision, source: sourceToken)
+            item?.title = clean
+            item?.revision += 1
         } catch {
-            services.report(error)
+            reloadFromStore()
+            services.preserveBoardText(textDraft(rawTitle))
         }
     }
 
@@ -336,22 +416,46 @@ final class BoardModel: ObservableObject {
     /// Applies a change to memory and the store and registers its inverse for undo. Every edit goes through here.
     @discardableResult
     func perform(_ raw: BoardChange, _ actionName: String) -> Bool {
+        perform(raw, actionName, restoring: nil)
+    }
+
+    struct SelectionSnapshot {
+        let order: [UUID]
+        let edges: Set<UUID>
+    }
+    var selectedContent: SelectionSnapshot { SelectionSnapshot(order: selectionOrder, edges: selectedEdges) }
+    func restoreSelection(_ snapshot: SelectionSnapshot) {
+        select(Set(snapshot.order), edges: snapshot.edges)
+        selectionOrder = snapshot.order
+        pruneSelection()
+    }
+
+    @discardableResult
+    private func perform(_ raw: BoardChange, _ actionName: String, restoring: SelectionSnapshot?, draft: UUID? = nil,
+                         onFailure: ((Error) -> Void)? = nil) -> Bool {
         guard !isReadOnly, !raw.isEmpty else { return false }
         var change = raw
         do {
             change.upsertNodes = try change.upsertNodes.map(Validation.sanitizeNode)
             change.upsertEdges = change.upsertEdges.map(Validation.sanitizeEdge)
             let inverse = change.inverse(in: document)
-            try store.applyBoardChange(change, to: boardID, source: sourceToken)
+            let before = selectedContent
+            let media = try store.applyBoardChange(change, to: boardID, expectedRevision: item?.revision,
+                                                   completingDraft: draft, source: sourceToken, retainingForUndo: inverse)
+            item?.revision += 1
             change.apply(to: &document)
+            if let restoring { restoreSelection(restoring) }
             // Each change is its own undo step, whether or not several happen in one event.
             let ownGroup = !undoManager.isUndoing && !undoManager.isRedoing
             if ownGroup { undoManager.beginUndoGrouping() }
-            undoManager.registerUndo(withTarget: self) { model in model.perform(inverse, actionName) }
+            undoManager.registerUndo(withTarget: self) { model in
+                withExtendedLifetime(media) { _ = model.perform(inverse, actionName, restoring: before) }
+            }
             undoManager.setActionName(actionName)
             if ownGroup { undoManager.endUndoGrouping() }
         } catch {
-            services.report(error)
+            if (error as? StorageError)?.code == "revision_conflict" { reloadFromStore() }
+            if let onFailure { onFailure(error) } else { services.report(error) }
             return false
         }
         pruneSelection()
@@ -369,11 +473,18 @@ final class BoardModel: ObservableObject {
 
     private func pruneSelection() {
         let nodeIDs = Set(document.nodes.map(\.id)), edgeIDs = Set(document.edges.map(\.id))
-        if !selection.isSubset(of: nodeIDs) { selection.formIntersection(nodeIDs) }
-        if !selectedEdges.isSubset(of: edgeIDs) { selectedEdges.formIntersection(edgeIDs) }
+        select(selection.intersection(nodeIDs), edges: selectedEdges.intersection(edgeIDs))
     }
 
-    func select(_ ids: Set<UUID>, edges: Set<UUID> = []) { selection = ids; selectedEdges = edges }
+    func select(_ ids: Set<UUID>, edges: Set<UUID> = []) {
+        guard selection != ids || selectedEdges != edges else { return }
+        // Assistive clients query both sets synchronously on selectedChildrenChanged.
+        updatingSelection = true
+        selection = ids
+        selectedEdges = edges
+        updatingSelection = false
+        canvas?.selectionChanged()
+    }
 
     // MARK: Creating
 
@@ -385,6 +496,35 @@ final class BoardModel: ObservableObject {
         var p = origin
         while document.nodes.contains(where: { abs($0.x - p.x) < 8 && abs($0.y - p.y) < 8 }) { p.x += 24; p.y += 24 }
         return snapToGrid ? CGPoint(x: BoardGeometry.snap(p.x), y: BoardGeometry.snap(p.y)) : p
+    }
+
+    /// Menu and keyboard additions have no explicit drop point. Keep existing
+    /// text visible by trying nearby positions, then use the outside margin.
+    private func suggestedOrigin(_ point: CGPoint, size: CGSize) -> CGPoint {
+        let cards = document.nodes.filter { $0.kind != .frame }
+        let view = camera.visibleRect(viewSize: viewSize)
+        let dx = size.width + 24, dy = size.height + 24
+        var closest: CGPoint?
+        func candidate(_ x: Int, _ y: Int) -> CGPoint? {
+            let raw = CGPoint(x: point.x + CGFloat(x) * dx, y: point.y + CGFloat(y) * dy)
+            let p = snapToGrid ? CGPoint(x: BoardGeometry.snap(raw.x), y: BoardGeometry.snap(raw.y)) : raw
+            let rect = CGRect(origin: p, size: size)
+            guard !cards.contains(where: { $0.rect.intersects(rect.insetBy(dx: -8, dy: -8)) }) else { return nil }
+            if closest == nil { closest = p }
+            return view.contains(rect) ? p : nil
+        }
+        if let p = candidate(0, 0) { return p }
+        for step in 1...4 {
+            for (x, y) in [(0, step), (step, 0), (-step, 0), (0, -step)] {
+                if let p = candidate(x, y) { return p }
+            }
+            for x in -step...step where x != 0 {
+                for y in [step, -step] {
+                    if let p = candidate(x, y) { return p }
+                }
+            }
+        }
+        return closest ?? freeOrigin(CGPoint(x: BoardGeometry.bounds(of: cards).maxX + 24, y: point.y))
     }
 
     @discardableResult
@@ -399,7 +539,8 @@ final class BoardModel: ObservableObject {
         default: size = CGSize(width: 200, height: 80)
         }
         let anchor = point ?? viewCenter
-        let origin = freeOrigin(centered ? CGPoint(x: anchor.x - size.width / 2, y: anchor.y - size.height / 2) : anchor)
+        let wanted = centered ? CGPoint(x: anchor.x - size.width / 2, y: anchor.y - size.height / 2) : anchor
+        let origin = point == nil && kind != .frame ? suggestedOrigin(wanted, size: size) : freeOrigin(wanted)
         var node = BoardNode(kind: kind, x: origin.x, y: origin.y, width: size.width, height: size.height, z: kind == .frame ? (document.nodes.map(\.z).min() ?? 0) - 1 : nextZ,
                              color: kind == .sticky ? "gold" : "paper")
         if kind == .checklist { node.checklist = [ChecklistEntry(text: "")] }
@@ -414,6 +555,7 @@ final class BoardModel: ObservableObject {
         }
         guard perform(BoardChange(upsertNodes: [node]), name) else { return nil }
         select([node.id])
+        if point == nil, !camera.visibleRect(viewSize: viewSize).contains(node.rect) { center(on: node.id) }
         if edit { canvas?.beginEditing(nodeID: node.id) }
         return node.id
     }
@@ -450,11 +592,44 @@ final class BoardModel: ObservableObject {
         return created
     }
 
-    func nodes(for attachments: [Attachment], at point: CGPoint) {
-        guard !isReadOnly else { return }
+    @discardableResult
+    func nodes(for attachments: [Attachment], at point: CGPoint) -> Bool {
+        guard !isReadOnly else {
+            services.notice("This board is no longer editable. No files were added.")
+            return false
+        }
         let created = Self.makeAttachmentNodes(for: attachments, at: point, startZ: nextZ, existing: document.nodes, snap: snapToGrid)
-        guard !created.isEmpty, perform(BoardChange(upsertNodes: created), created.count == 1 ? "Add File" : "Add Files") else { return }
+        guard !created.isEmpty, perform(BoardChange(upsertNodes: created), created.count == 1 ? "Add File" : "Add Files") else { return false }
         select(Set(created.map(\.id)))
+        return true
+    }
+
+    /// A paste or drop may finish after the canvas has closed. Use the
+    /// original board and commit once. Keep the normal undo path while open.
+    private func insertAttachments(at point: CGPoint, load: @escaping @MainActor () async -> [Attachment]) {
+        let id = boardID, services = services, snap = snapToGrid
+        let ticket = services.beginInsertion()
+        Task { @MainActor [weak self] in
+            defer { services.finishInsertion(ticket) }
+            let imported = await load()
+            guard !imported.isEmpty else { return }
+            if let self {
+                if !self.nodes(for: imported, at: point) { services.discardUnusedImports(imported) }
+                return
+            }
+            do {
+                let board = try services.store.board(id)
+                let startZ = (board.document.nodes.map(\.z).max() ?? 0) + 1
+                let created = Self.makeAttachmentNodes(for: imported, at: point, startZ: startZ,
+                                                       existing: board.document.nodes, snap: snap)
+                try services.store.applyBoardChange(BoardChange(upsertNodes: created), to: id,
+                                                    expectedRevision: board.item.revision)
+                services.store.flushIndex()
+            } catch {
+                services.discardUnusedImports(imported)
+                services.report(error)
+            }
+        }
     }
 
     /// Turns pasteboard contents into cards at `point` (board coordinates). Used by drop and paste.
@@ -469,21 +644,8 @@ final class BoardModel: ObservableObject {
             return addNoteReference(id, at: point)
         }
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            let targetBoardID = boardID
-            let services = self.services
-            let snap = snapToGrid
-            Task { @MainActor [weak self] in
-                let imported = await services.importFiles(urls)
-                guard !imported.isEmpty else { return }
-                if let self, self.canvas?.window != nil {
-                    self.nodes(for: imported, at: point)
-                } else if let board = try? services.store.board(targetBoardID), board.item.trashedAt == nil {
-                    let startZ = (board.document.nodes.map(\.z).max() ?? 0) + 1
-                    let created = Self.makeAttachmentNodes(for: imported, at: point, startZ: startZ, existing: board.document.nodes, snap: snap)
-                    try? services.store.applyBoardChange(BoardChange(upsertNodes: created), to: targetBoardID)
-                    services.store.flushIndex()
-                }
-            }
+            let mode = Preferences.importMode
+            insertAttachments(at: point) { [services] in await services.importFiles(urls, mode: mode) }
             return true
         }
         if let string = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines), !string.isEmpty {
@@ -491,17 +653,27 @@ final class BoardModel: ObservableObject {
             if !string.contains(where: \.isNewline), !string.contains(" "), let comps = URLComponents(string: string), ["http", "https"].contains(comps.scheme?.lowercased() ?? ""), let link = Validation.safeLink(string) {
                 return addNode(.link, at: point, edit: false) { $0.url = link } != nil
             }
+            guard string.count <= Limits.maxNodeTextLength else {
+                services.report(StorageError("too_large", "A board card can hold \(Limits.maxNodeTextLength) characters. Paste into a note or split the text between cards."))
+                return false
+            }
             return addNode(.text, at: point, edit: false) { n in
-                n.text = String(string.prefix(Limits.maxNodeTextLength))
+                n.text = string
                 n.width = 240
                 n.height = min(400, max(80, Double(string.count) / 30 * 18 + 40))
             } != nil
         }
         for type in [NSPasteboard.PasteboardType.png, .tiff] {
             if let data = pasteboard.data(forType: type) {
-                var png = data
-                if type == .tiff, let rep = NSBitmapImageRep(data: data), let converted = rep.representation(using: .png, properties: [:]) { png = converted }
-                if let a = services.importData(png, filename: "Pasted Image.png") { nodes(for: [store.attachment(a.id) ?? a], at: point); return true }
+                let name = type == .tiff ? "Pasted Image.tiff" : "Pasted Image.png"
+                if data.count > 4 * 1024 * 1024 {
+                    insertAttachments(at: point) { [services] in await services.largePastedImage(data, filename: name) }
+                    return true
+                }
+                guard let image = services.pastedImage(data, filename: name) else { return false }
+                if nodes(for: [image], at: point) { return true }
+                services.discardUnusedImports([image])
+                return false
             }
         }
         return false
@@ -522,14 +694,32 @@ final class BoardModel: ObservableObject {
         BoardClip(nodes: document.nodes.filter { ids.contains($0.id) }, edges: document.edges.filter { ids.contains($0.from) && ids.contains($0.to) })
     }
 
-    func copySelection() {
+    // Stage both representations before replacing clipboard contents. A title alone
+    // cannot recover a card's body, attachments, checklist or connections.
+    var writeBoardClip: @MainActor (Data, String) -> Bool = { data, titles in
+        let item = NSPasteboardItem()
+        guard item.setData(data, forType: BoardPasteboard.nodes),
+              item.setString(titles, forType: .string) else { return false }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+
+    @discardableResult
+    func copySelection() -> Bool {
         canvas?.endEditing()
-        guard !selection.isEmpty else { return }
+        guard !selection.isEmpty else { return false }
         let clip = clip(for: selection)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        if let data = try? JSONEncoder().encode(clip) { pb.setData(data, forType: BoardPasteboard.nodes) }
-        pb.setString(clip.nodes.map { BoardOutline.title(of: $0, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle }) }.joined(separator: "\n"), forType: .string)
+        guard clip.nodes.count == selection.count, let data = try? JSONEncoder().encode(clip) else {
+            services.report(StorageError("board_clip", "Couldn’t prepare the selected cards for copying. The cards were kept on the board."))
+            return false
+        }
+        let titles = clip.nodes.map { BoardOutline.title(of: $0, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle }) }.joined(separator: "\n")
+        guard writeBoardClip(data, titles) else {
+            services.report(StorageError("clipboard", "Couldn’t copy the cards to the clipboard. The cards were kept on the board. Try again."))
+            return false
+        }
+        return true
     }
 
     func paste(_ clip: BoardClip, at point: CGPoint?) {
@@ -565,10 +755,21 @@ final class BoardModel: ObservableObject {
         }
     }
 
-    func commitEdit(nodeID: UUID, text raw: String) {
-        guard var node = node(nodeID) else { return }
+    func textDraft(_ text: String, session: UUID = UUID()) -> BoardTextDraft {
+        BoardTextDraft(id: session, boardID: boardID, title: item?.displayTitle ?? "Board", text: text)
+    }
+
+    private func finishUnchanged(_ session: UUID?) {
+        guard let session else { return }
+        do { try store.discardDraft(session) } catch { services.report(error) }
+    }
+
+    func commitEdit(nodeID: UUID, text raw: String, session: UUID? = nil) {
+        let draft = textDraft(raw, session: session ?? UUID())
+        guard var node = node(nodeID) else { services.preserveBoardText(draft); return }
+        if raw == editableText(for: node) { finishUnchanged(session); return }
         let before = node
-        let text = String(raw.prefix(Limits.maxNodeTextLength))
+        let text = raw
         switch node.kind {
         case .checklist:
             var lines = text.components(separatedBy: "\n")
@@ -600,15 +801,24 @@ final class BoardModel: ObservableObject {
         default:
             node.text = text
         }
-        if node != before { perform(BoardChange(upsertNodes: [node]), "Edit Card") }
+        guard node != before else { finishUnchanged(session); return }
+        // Imported checklists may already contain 200 entries. Never let
+        // storage normalization silently drop a writer's next line.
+        guard node.text.count <= Limits.maxNodeTextLength, node.checklist.count <= 200,
+              node.checklist.allSatisfy({ $0.text.count <= 1_000 }),
+              perform(BoardChange(upsertNodes: [node]), "Edit Card", restoring: nil, draft: session)
+        else { services.preserveBoardText(draft); return }
     }
 
-    func commitEdgeLabel(edgeID: UUID, label: String) {
-        guard var edge = edge(edgeID) else { return }
+    func commitEdgeLabel(edgeID: UUID, label: String, session: UUID? = nil) {
+        let draft = textDraft(label, session: session ?? UUID())
+        guard var edge = edge(edgeID) else { services.preserveBoardText(draft); return }
         let clean = label.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-        guard clean != edge.label else { return }
+        guard clean != edge.label else { finishUnchanged(session); return }
         edge.label = clean
-        perform(BoardChange(upsertEdges: [edge]), "Edit Label")
+        guard clean.count <= Limits.maxEdgeLabelLength,
+              perform(BoardChange(upsertEdges: [edge]), "Edit Label", restoring: nil, draft: session)
+        else { services.preserveBoardText(draft); return }
     }
 
     func toggleChecklist(nodeID: UUID, index: Int) {
@@ -636,6 +846,15 @@ final class BoardModel: ObservableObject {
         perform(BoardChange(upsertNodes: moved), "Move")
     }
 
+    func resizeSelection(dx: Double, dy: Double) {
+        let resized = selectedNodes.compactMap { node -> BoardNode? in
+            let corner = CGPoint(x: node.rect.maxX + dx, y: node.rect.maxY + dy)
+            let result = BoardGeometry.resized(node, corner: .bottomRight, to: corner, snap: false)
+            return result == node ? nil : result
+        }
+        perform(BoardChange(upsertNodes: resized), resized.count == 1 ? "Resize Card" : "Resize Cards")
+    }
+
     // MARK: Commands
 
     func run(_ command: BoardCommand) {
@@ -660,7 +879,13 @@ final class BoardModel: ObservableObject {
             if perform(BoardChange(upsertEdges: edges), "Connect Cards") { selectedEdges = Set(edges.map(\.id)) }
         case .toggleEdgeDirection:
             let edges = document.edges.filter { selectedEdges.contains($0.id) }.map { e -> BoardEdge in var m = e; m.directed.toggle(); return m }
-            perform(BoardChange(upsertEdges: edges), "Toggle Arrow")
+            if perform(BoardChange(upsertEdges: edges), "Toggle Arrow") {
+                if edges.count == 1, let edge = edges.first {
+                    services.announce(edge.directed ? "Arrow added." : "Arrow removed.", .medium)
+                } else {
+                    services.announce("\(edges.filter(\.directed).count) of \(edges.count) selected connections now have arrows.", .medium)
+                }
+            }
         case .duplicate:
             canvas?.endEditing()
             guard !isReadOnly, !selection.isEmpty else { return }
@@ -774,6 +999,7 @@ final class BoardModel: ObservableObject {
     }
 
     private func createNote(asTasks: Bool) {
+        guard !isReadOnly else { return }
         let source = selection.isEmpty ? document.nodes : selectedNodes
         guard !source.isEmpty else { return }
         let ids = Set(source.map(\.id))
@@ -781,15 +1007,39 @@ final class BoardModel: ObservableObject {
         let blocks = BoardOutline.blocks(for: source, edges: edges, asTasks: asTasks, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle })
         let boardTitle = item?.displayTitle ?? "Board"
         do {
-            let note = try store.createNote(in: item?.notebookID, title: asTasks ? "Tasks from \(boardTitle)" : "Notes from \(boardTitle)", blocks: blocks)
-            // The original cards stay; a linked card next to them points at the new note.
+            let suggested = (asTasks ? "Tasks from " : "Notes from ") + boardTitle
+            let note = try store.createNote(in: item?.notebookID,
+                                            title: suggested.count <= Limits.maxTitleLength ? suggested : boardTitle,
+                                            blocks: blocks)
             let bounds = BoardGeometry.bounds(of: source)
-            var ref = BoardNode(kind: .noteRef, x: bounds.maxX + 60, y: bounds.minY, width: 240, height: 68, z: nextZ, text: note.displayTitle, targetItemID: note.id)
-            let o = freeOrigin(CGPoint(x: ref.x, y: ref.y)); ref.x = o.x; ref.y = o.y
-            perform(BoardChange(upsertNodes: [ref]), asTasks ? "Convert to Tasks" : "Create Note from Selection")
-            let open = services.openItem
-            services.notice("Created “\(note.displayTitle)” from \(source.count) card\(source.count == 1 ? "" : "s"). The cards are still on the board.", actionTitle: "Open Note") { open(note.id) }
+            linkConvertedNote(note, at: CGPoint(x: bounds.maxX + 60, y: bounds.minY), count: source.count, asTasks: asTasks)
         } catch { services.report(error) }
+    }
+
+    // The note has already committed. Retry only the reference, even if the selection changes.
+    private func linkConvertedNote(_ note: ItemSummary, at point: CGPoint, count: Int, asTasks: Bool) {
+        if !document.nodes.contains(where: { $0.kind == .noteRef && $0.targetItemID == note.id }) {
+            let origin = freeOrigin(point)
+            let ref = BoardNode(kind: .noteRef, x: origin.x, y: origin.y, width: 240, height: 68,
+                                z: nextZ, text: note.displayTitle, targetItemID: note.id)
+            let action = asTasks ? "Convert to Tasks" : "Create Note from Selection"
+            let linked = perform(BoardChange(upsertNodes: [ref]), action, restoring: nil) { [weak self] error in
+                guard let self else { return }
+                self.services.bannerAction = { [weak self, weak services = self.services] in
+                    guard let self, !self.isReadOnly, let saved = self.store.item(note.id), saved.trashedAt == nil else {
+                        services?.report(StorageError("unavailable", "Reopen the board and check that both the board and note are available before linking."))
+                        return
+                    }
+                    self.linkConvertedNote(saved, at: point, count: count, asTasks: asTasks)
+                }
+                self.services.banner = Banner(message: "Note saved without a board link. \(error.localizedDescription) Find “\(note.displayTitle)” in All Notes.",
+                                              isError: true, actionTitle: "Retry Link")
+            }
+            guard linked else { return }
+        }
+        let open = services.openItem
+        services.notice("Created “\(note.displayTitle)” from \(count) card\(count == 1 ? "" : "s") and linked it on the board.",
+                        actionTitle: "Open Note") { open(note.id) }
     }
 
     // MARK: Activation
@@ -825,7 +1075,7 @@ final class BoardModel: ObservableObject {
         case .checklist: kind = "Checklist, \(node.checklist.filter(\.done).count) of \(node.checklist.count) done"
         case .frame: kind = "Section"
         }
-        let title = BoardOutline.title(of: node, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle })
+        let title = BoardOutline.title(of: node, itemTitle: linkedTitle)
         let links = document.edges.filter { $0.from == node.id || $0.to == node.id }.count
         return "\(kind): \(title)" + (links > 0 ? ", \(links) connection\(links == 1 ? "" : "s")" : "")
     }
@@ -869,7 +1119,8 @@ final class BoardModel: ObservableObject {
             case .markdown:
                 data = Data(BoardOutline.markdown(title: item?.title ?? "", doc: document, itemTitle: { [weak self] in self?.lookupItem($0)?.displayTitle }).utf8)
             }
-            try data.write(to: url, options: .atomic)
+            try SingleFileExport.checkDestination(url, outside: store.paths)
+            try SingleFileExport.write(to: url) { try data.write(to: $0, options: .withoutOverwriting) }
             services.notice("Exported “\(url.lastPathComponent)”.", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         } catch { services.report(error) }
     }

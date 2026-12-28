@@ -6,19 +6,27 @@ import ShadowNotesCore
 public struct BoardWorkspaceView: View {
     @EnvironmentObject private var services: AppServices
     private let boardID: UUID
+    @Binding private var writingRequest: UUID?
 
-    public init(boardID: UUID) { self.boardID = boardID }
+    public init(boardID: UUID, writingRequest: Binding<UUID?> = .constant(nil)) {
+        self.boardID = boardID
+        _writingRequest = writingRequest
+    }
 
     public var body: some View {
-        BoardWorkspaceContent(model: BoardModel(boardID: boardID, services: services))
+        BoardWorkspaceContent(model: BoardModel(boardID: boardID, services: services), writingRequest: $writingRequest)
             .id(boardID)
     }
 }
 
 private struct BoardWorkspaceContent: View {
     @StateObject private var model: BoardModel
+    @Binding private var writingRequest: UUID?
 
-    init(model: @autoclosure @escaping () -> BoardModel) { _model = StateObject(wrappedValue: model()) }
+    init(model: @autoclosure @escaping () -> BoardModel, writingRequest: Binding<UUID?>) {
+        _model = StateObject(wrappedValue: model())
+        _writingRequest = writingRequest
+    }
 
     var body: some View {
         Group {
@@ -30,55 +38,71 @@ private struct BoardWorkspaceContent: View {
                     BoardToolbar(model: model)
                     Divider().overlay(Theme.separator)
                     if model.isReadOnly {
-                        HStack(spacing: 10) {
-                            Image(systemName: "trash")
-                            Text("This board is in the Trash. Restore it to edit.")
-                            Spacer()
-                            Button("Restore") { model.services.store.restoreItems([model.boardID]) }
-                        }
-                        .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
-                        .padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
+                        TrashRestoreBar { model.services.changeItems([model.boardID], .restore) }
+                        Divider().overlay(Theme.separator)
                     }
-                    HStack(spacing: 0) {
-                        if model.showOutline {
-                            BoardOutlinePanel(model: model).frame(width: 230)
-                            Divider().overlay(Theme.separator)
+                    GeometryReader { workspace in
+                        HStack(spacing: 0) {
+                            if model.showOutline {
+                                // Leave most of a split-window detail pane for the actual board.
+                                let width = min(230, floor(workspace.size.width * 0.375))
+                                BoardOutlinePanel(model: model, width: width).frame(width: width)
+                                Divider().overlay(Theme.separator)
+                            }
+                            canvas.clipped()
                         }
-                        canvas
                     }
                 }
             }
         }
         .background(Theme.canvas)
+        .focusedSceneValue(\.boardHasSelectedCards, !model.selection.isEmpty)
+        .focusedSceneValue(\.boardActions, Set(BoardCommand.allCases.filter(model.isEnabled)))
+        .onChange(of: writingRequest, initial: true) { _, request in
+            guard request == model.boardID else { return }
+            model.needsCanvasFocus = true
+            model.canvas?.applyRequestedFocus()
+            writingRequest = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: .boardCommand)) { note in
             guard let raw = note.userInfo?["command"] as? String, let command = BoardCommand(rawValue: raw),
-                  model.canvas?.window?.isKeyWindow == true else { return }
+                  model.canvas?.window?.isKeyWindow == true, model.isEnabled(command) else { return }
             model.run(command)
         }
         .onDisappear { model.flush() }
     }
 
     private var canvas: some View {
-        ZStack {
-            BoardCanvasRepresentable(model: model)
-            if model.document.nodes.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "sparkles.rectangle.stack").font(.system(size: 30, weight: .light)).foregroundStyle(Theme.gold)
-                    Text("Start your board").font(.system(size: 17, weight: .semibold, design: .serif)).foregroundStyle(Theme.ink)
-                    Text("Double-click to add a card · drop files · ⌘-scroll to zoom")
-                        .font(.system(size: 13)).foregroundStyle(Theme.secondaryInk)
+        BoardCanvasRepresentable(model: model)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if model.document.nodes.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "rectangle.3.group").font(.system(size: 30, weight: .light))
+                            .foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                        if model.isReadOnly {
+                            Text("Empty board").font(.headline).foregroundStyle(.secondary)
+                        } else {
+                            Text("Start your board").font(.title3.weight(.semibold))
+                            Text("Press Return or double-click to add a card.\nDrop files anywhere on the board.")
+                                .font(.body).foregroundStyle(.secondary)
+                        }
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(16)
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
+                } else if model.showMinimap {
+                    // An overlay must never dictate the width of the underlying AppKit canvas.
+                    GeometryReader { canvas in
+                        let scale = min(1, canvas.size.width / 450, canvas.size.height / 400)
+                        BoardMinimap(model: model, viewportState: model.viewportState)
+                            .frame(width: 180 * scale, height: 124 * scale)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    }
                 }
-                .padding(24)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .combine)
             }
-            if model.showMinimap && !model.document.nodes.isEmpty {
-                BoardMinimap(model: model, viewportState: model.viewportState)
-                    .frame(width: 180, height: 124)
-                    .padding(14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-            }
-        }
     }
 }
 
@@ -87,15 +111,27 @@ private struct BoardWorkspaceContent: View {
 private struct BoardToolbar: View {
     @ObservedObject var model: BoardModel
     @State private var titleDraft = ""
+    @State private var titleAtFocus: String?
+    @State private var revisionAtFocus: Int?
     @FocusState private var titleFocused: Bool
 
     var body: some View {
+        GeometryReader { proxy in
+            controls(compact: proxy.size.width < 560)
+        }
+        .frame(height: 40)
+        .background(Theme.paper)
+    }
+
+    private func controls(compact: Bool) -> some View {
         HStack(spacing: 4) {
-            TextField("Untitled Board", text: $titleDraft)
+            TextField("Board title", text: $titleDraft)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .semibold, design: .serif))
+                .font(.headline)
                 .foregroundStyle(Theme.ink)
-                .frame(minWidth: 72, maxWidth: 168)
+                .lineLimit(1).truncationMode(.tail)
+                .frame(minWidth: 72, maxWidth: compact ? 132 : 168)
+                .help(titleDraft.isEmpty ? "Board title" : titleDraft)
                 .focused($titleFocused)
                 .disabled(model.isReadOnly)
                 .onAppear { titleDraft = model.item?.title ?? "" }
@@ -104,71 +140,112 @@ private struct BoardToolbar: View {
                     if !titleFocused, t != titleDraft { titleDraft = t }
                 }
                 .onChange(of: model.titleFocusRequest) { _, _ in titleFocused = true }
-                .onChange(of: titleFocused) { _, focused in if !focused { commitTitle() } }
+                .onChange(of: titleFocused) { _, focused in
+                    if focused {
+                        titleAtFocus = titleDraft
+                        revisionAtFocus = model.item?.revision
+                    } else {
+                        commitTitle()
+                        titleAtFocus = nil
+                        revisionAtFocus = nil
+                    }
+                }
                 .onSubmit { commitTitle(); model.canvas?.window?.makeFirstResponder(model.canvas) }
                 .onReceive(NotificationCenter.default.publisher(for: .flushEditors)) { _ in commitTitle() }
                 .accessibilityLabel("Board title")
-            separator
+            if !model.isReadOnly {
+                separator
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 4) {
-                    tool(.addCard, "rectangle", "Card")
-                    tool(.addSticky, "note", "Sticky")
-                    tool(.addChecklist, "checklist", "Checklist")
-                    tool(.addSection, "rectangle.dashed", "Section")
-                    tool(.addLink, "link", "Link")
-                }.fixedSize()
-                Menu {
-                    item(.addCard); item(.addSticky); item(.addChecklist); item(.addSection); item(.addLink)
-                } label: { Label("Add card", systemImage: "plus.square").labelStyle(.iconOnly) }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .disabled(model.isReadOnly)
-                    .help("Add to board").accessibilityLabel("Add to board")
-            }
-            separator
-            tool(.connectSelected, "arrow.right", "Connect selected cards (⌘L)")
-
-            Menu {
-                ForEach(BoardPalette.keys, id: \.self) { key in
-                    Button { model.setColor(key) } label: {
-                        Label { Text(BoardPalette.label(key)) } icon: { Image(nsImage: BoardCanvasNSView.swatch(key)) }
+                ViewThatFits(in: .horizontal) {
+                    if !compact {
+                        HStack(spacing: 4) {
+                            tool(.addCard, "rectangle", "Card")
+                            tool(.addSticky, "note", "Sticky")
+                            tool(.addChecklist, "checklist", "Checklist")
+                            tool(.addSection, "rectangle.dashed", "Section")
+                            tool(.addLink, "link", "Link")
+                        }.fixedSize()
                     }
+                    Menu {
+                        item(.addCard); item(.addSticky); item(.addChecklist); item(.addSection); item(.addLink)
+                    } label: { Label("Add card", systemImage: "plus.square").labelStyle(.iconOnly) }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .help("Add to board").accessibilityLabel("Add to board")
                 }
-            } label: { Label("Card color", systemImage: "paintpalette").labelStyle(.iconOnly) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .disabled(model.isReadOnly || model.selection.isEmpty)
-                .help("Card color").accessibilityLabel("Card color")
+                separator
+                if !compact { tool(.connectSelected, "arrow.right", "Connect selected cards (⌘L)") }
 
-            Menu {
-                Section("Layout") { item(.layoutRadial); item(.layoutGrid); item(.layoutFlow) }
-                Section("Align") { item(.alignLeft); item(.alignCenterX); item(.alignRight); item(.alignTop); item(.alignCenterY); item(.alignBottom) }
-                Section("Distribute") { item(.distributeH); item(.distributeV) }
-                Section("Order") { item(.bringToFront); item(.sendToBack) }
-            } label: { Label("Arrange", systemImage: "square.grid.3x3.square").labelStyle(.iconOnly) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .disabled(model.isReadOnly)
-                .help("Arrange").accessibilityLabel("Arrange")
+                Menu {
+                    ForEach(BoardPalette.keys, id: \.self) { key in
+                        Button { model.setColor(key) } label: {
+                            Label { Text(BoardPalette.label(key)) } icon: { Image(nsImage: BoardCanvasNSView.swatch(key)) }
+                        }
+                    }
+                } label: { Label("Card color", systemImage: "paintpalette").labelStyle(.iconOnly) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .disabled(model.selection.isEmpty)
+                    .help("Card color").accessibilityLabel("Card color")
 
-            Menu {
-                item(.noteFromSelection); item(.tasksFromSelection)
-            } label: { Label("Create note from selection", systemImage: "doc.badge.plus").labelStyle(.iconOnly) }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .disabled(model.isReadOnly || model.selection.isEmpty)
-                .help("Turn the selected cards into a note").accessibilityLabel("Create note from selection")
+                Menu {
+                    Section("Layout") { item(.layoutRadial); item(.layoutGrid); item(.layoutFlow) }
+                    Section("Align") { item(.alignLeft); item(.alignCenterX); item(.alignRight); item(.alignTop); item(.alignCenterY); item(.alignBottom) }
+                    Section("Distribute") { item(.distributeH); item(.distributeV) }
+                    Section("Order") { item(.bringToFront); item(.sendToBack) }
+                } label: { Label("Arrange", systemImage: "square.grid.3x3.square").labelStyle(.iconOnly) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .disabled(model.document.nodes.count < 2 && model.selection.isEmpty)
+                    .help("Arrange").accessibilityLabel("Arrange")
+            }
 
-            Spacer(minLength: 6)
-
-            toggle($model.showOutline, "sidebar.left", "Outline")
-            toggle($model.showMinimap, "map", "Minimap")
-            Menu {
-                Toggle("Show Grid", isOn: $model.showGrid)
-                Toggle("Snap to Grid", isOn: $model.snapToGrid)
-            } label: { Label("Grid options", systemImage: "grid").labelStyle(.iconOnly) }
+            if compact {
+                Spacer(minLength: 2)
+                tool(.zoomToFit, "arrow.up.left.and.arrow.down.right", "Zoom to fit (⌘1)")
+                Menu {
+                    connectionNavigation
+                    if !model.isReadOnly {
+                        item(.connectSelected)
+                        noteActions
+                        Divider()
+                    }
+                    Toggle("Outline", isOn: $model.showOutline)
+                    Toggle("Minimap", isOn: $model.showMinimap)
+                    Toggle("Show Grid", isOn: $model.showGrid)
+                    Toggle("Snap to Grid", isOn: $model.snapToGrid)
+                    Divider()
+                    item(.zoomIn)
+                    item(.zoomOut)
+                    item(.zoomToFit)
+                    item(.resetZoom)
+                } label: { Label("Board options", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                .help("Grid").accessibilityLabel("Grid options")
-            separator
-            BoardZoomControls(model: model, viewportState: model.viewportState)
-            separator
+                .help(model.isReadOnly ? "Connections, outline, grid and zoom" : "Connections, notes, outline and zoom")
+                .accessibilityLabel("Board options")
+            } else {
+                if !model.isReadOnly {
+                    Menu { noteActions } label: {
+                        Label(model.selection.isEmpty ? "Create note from board" : "Create note from selection",
+                              systemImage: "doc.badge.plus").labelStyle(.iconOnly)
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .disabled(!model.isEnabled(.noteFromSelection))
+                    .help(model.selection.isEmpty ? "Turn all cards into a note" : "Turn the selected cards into a note")
+                }
+
+                Spacer(minLength: 6)
+
+                toggle($model.showOutline, "sidebar.left", "Outline")
+                toggle($model.showMinimap, "map", "Minimap")
+                Menu {
+                    Toggle("Show Grid", isOn: $model.showGrid)
+                    Toggle("Snap to Grid", isOn: $model.snapToGrid)
+                    connectionNavigation
+                } label: { Label("Grid and connections", systemImage: "grid").labelStyle(.iconOnly) }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .help("Grid and connections").accessibilityLabel("Grid and connections")
+                separator
+                BoardZoomControls(model: model, viewportState: model.viewportState)
+                separator
+            }
             Menu {
                 item(.exportPNG); item(.exportPDF)
                 Divider()
@@ -180,12 +257,15 @@ private struct BoardToolbar: View {
         .buttonStyle(.borderless)
         .foregroundStyle(Theme.ink)
         .padding(.horizontal, 12)
-        .frame(height: 38)
-        .background(Theme.paper)
+        .frame(height: 40)
     }
 
     private func commitTitle() {
-        model.rename(to: titleDraft)
+        guard let original = titleAtFocus else { return }
+        if titleDraft != original { model.rename(to: titleDraft, expectedRevision: revisionAtFocus) }
+        titleDraft = model.item?.title ?? ""
+        titleAtFocus = titleDraft
+        revisionAtFocus = model.item?.revision
     }
 
     private var separator: some View {
@@ -199,6 +279,27 @@ private struct BoardToolbar: View {
         .disabled(!model.isEnabled(command))
         .help(help)
         .accessibilityLabel(command.title)
+    }
+
+    @ViewBuilder private var connectionNavigation: some View {
+        if !model.document.edges.isEmpty {
+            Section("Connections") {
+                Button("Next Connection (C)") { model.canvas?.cycleConnection(backward: false) }
+                Button("Previous Connection (⇧C)") { model.canvas?.cycleConnection(backward: true) }
+            }
+        }
+    }
+
+    @ViewBuilder private var noteActions: some View {
+        if model.selection.isEmpty {
+            Button("Create Note from Entire Board") { model.run(.noteFromSelection) }
+                .disabled(!model.isEnabled(.noteFromSelection))
+            Button("Create Tasks from Entire Board") { model.run(.tasksFromSelection) }
+                .disabled(!model.isEnabled(.tasksFromSelection))
+        } else {
+            item(.noteFromSelection)
+            item(.tasksFromSelection)
+        }
     }
 
     private func item(_ command: BoardCommand) -> some View {
@@ -255,14 +356,25 @@ private struct BoardZoomControls: View {
 
 private struct BoardOutlinePanel: View {
     @ObservedObject var model: BoardModel
+    let width: CGFloat
 
     var body: some View {
         let rows = model.outlineRows
+        let indent = min(12, max(2, (width - 106) / 8))
         VStack(alignment: .leading, spacing: 0) {
-            Text("OUTLINE").font(.system(size: 10.5, weight: .semibold)).kerning(0.8).foregroundStyle(Theme.tertiaryInk)
-                .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 6)
+            HStack {
+                Text("Outline").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button { model.showOutline = false } label: {
+                    Label("Hide Outline", systemImage: "xmark").labelStyle(.iconOnly)
+                        .font(.caption).frame(width: 24, height: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Hide Outline")
+            }
+            .foregroundStyle(Theme.secondaryInk)
+            .padding(.leading, 14).padding(.trailing, 6).padding(.top, 6).padding(.bottom, 4)
             if rows.isEmpty {
-                Text("Cards you add appear here as an outline.")
+                Text(model.isReadOnly ? "No cards" : "Cards you add appear here as an outline.")
                     .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).padding(.horizontal, 14).padding(.top, 4)
                 Spacer()
             } else {
@@ -284,12 +396,14 @@ private struct BoardOutlinePanel: View {
                                     }
                                     Spacer(minLength: 0)
                                 }
-                                .padding(.leading, 10 + CGFloat(min(row.depth, 8)) * 12).padding(.trailing, 8).padding(.vertical, 4)
+                                .padding(.leading, 10 + CGFloat(min(row.depth, 8)) * indent).padding(.trailing, 8).padding(.vertical, 4)
                                 .background(RoundedRectangle(cornerRadius: 5).fill(model.selection.contains(row.nodeID) ? Theme.selection : .clear))
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("\(row.title.isEmpty ? "Untitled card" : row.title), level \(row.depth + 1)")
+                            .help(row.title.isEmpty ? "Untitled card" : row.title)
+                            .accessibilityValue(row.edgeLabel)
                             .accessibilityAddTraits(model.selection.contains(row.nodeID) ? .isSelected : [])
                         }
                     }

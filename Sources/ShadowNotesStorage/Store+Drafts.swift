@@ -32,13 +32,36 @@ extension Store {
         }
     }
 
+    /// A board edit can return to its starting value after a checkpoint.
+    public func discardDraft(_ session: UUID) throws {
+        try sync { try db.run("DELETE FROM meta WHERE key = ?", ["draft:" + session.uuidString]) }
+    }
+
     /// Commit the checkpoint first. A failed note transaction must leave the draft recoverable.
     public func commitDraft(_ session: UUID, noteID: UUID, title: String, blocks: [ContentBlock],
                             expectedRevision: Int, source: String) throws -> ItemSummary {
         try checkpointDraft(session, noteID: noteID, title: title, blocks: blocks)
         return try sync {
             try db.transaction {
-                let saved = try saveNote(noteID, title: title, blocks: blocks, expectedRevision: expectedRevision, source: source)
+                let saved: ItemSummary
+                do {
+                    // AppKit can keep an undo action alive past the cleanup
+                    // interval, even before the note's first automatic revision.
+                    // Snapshot only when an editor drops the last use in this note.
+                    let prior = try db.query("SELECT attachment_id FROM attachment_refs WHERE item_id = ?", [noteID]) {
+                        $0.uuid("attachment_id")
+                    }
+                    let removed = !prior.isEmpty && !Set(prior).isSubset(of: blocks.compactMap(\.attachmentID))
+                    saved = try saveNote(noteID, title: title, blocks: blocks, expectedRevision: expectedRevision, source: source,
+                                         snapshotReason: removed ? "Before removing an attachment" : nil)
+                } catch let failure as StorageError where failure.code == "not_found" {
+                    // A second writer may have emptied Trash. Confirm deletion under
+                    // the same write lock before sending the draft to conflict recovery.
+                    guard try db.scalarInt("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?)", [noteID]) == 0 else {
+                        throw failure
+                    }
+                    throw StorageError("revision_conflict", "The original note was deleted while you were editing it.")
+                }
                 try db.run("DELETE FROM meta WHERE key = ?", ["draft:" + session.uuidString])
                 return saved
             }
@@ -50,13 +73,54 @@ extension Store {
         try checkpointDraft(session, noteID: noteID, title: title, blocks: blocks)
         return try sync {
             try db.transaction {
-                guard let current = item(noteID) else { throw StorageError.notFound("Note") }
-                let copy = try createNote(in: current.notebookID, title: "Recovered edits — " + title,
-                                          blocks: Validation.sanitizeBlocks(blocks, regenerateIDs: true), tags: current.tags)
+                let current = try db.first("SELECT \(Self.itemColumns) FROM items WHERE id = ?", [noteID], Self.item)
+                if current == nil {
+                    // The stale editor may have recorded its caret after deletion.
+                    try db.run("DELETE FROM meta WHERE key = ?", ["writingPosition:" + noteID.uuidString])
+                }
+                let copy = try createRecoveryNote(title: title, blocks: blocks, tags: current?.tags ?? [], conflict: true)
                 try db.run("DELETE FROM meta WHERE key = ?", ["draft:" + session.uuidString])
                 return copy
             }
         }
+    }
+
+    // A checkpoint may contain a field the writer was still correcting. Keep its
+    // full value in the recovery body. If the expanded note exceeds the block
+    // limit, creation fails and the transaction leaves the checkpoint intact.
+    private func createRecoveryNote(title: String, blocks: [ContentBlock], tags: [String] = [], conflict: Bool = false) throws -> ItemSummary {
+        var recovered = [ContentBlock]()
+        func retain(_ text: String, as label: String) {
+            recovered.append(ContentBlock(.heading3, label))
+            var remaining = text[...]
+            while !remaining.isEmpty {
+                let part = remaining.prefix(Limits.maxBlockTextLength)
+                recovered.append(ContentBlock(kind: .code, code: String(part)))
+                remaining = remaining[part.endIndex...]
+            }
+        }
+        let clean = Validation.cleanTitle(title)
+        if (try? Validation.validatedTitle(title)) == nil { retain(title, as: "Full title") }
+        let labeled = "Recovered edits — " + clean
+        let name = conflict && labeled.count <= Limits.maxTitleLength ? labeled : clean
+        for var block in blocks {
+            block.id = UUID()
+            if block.kind.isMedia {
+                if block.caption.count > Limits.maxMediaTextLength {
+                    retain(block.caption, as: "Full caption")
+                    block.caption = String(block.caption.prefix(Limits.maxMediaTextLength))
+                }
+                if block.altText.count > Limits.maxMediaTextLength {
+                    retain(block.altText, as: "Full image description")
+                    block.altText = String(block.altText.prefix(Limits.maxMediaTextLength))
+                }
+            } else if block.kind == .code, block.language.count > Limits.maxCodeLanguageLength {
+                retain(block.language, as: "Full code language")
+                block.language = String(block.language.prefix(Limits.maxCodeLanguageLength))
+            }
+            recovered.append(block)
+        }
+        return try createNote(in: privateRecoveryNotebook(), title: name, blocks: recovered, tags: tags)
     }
 
     /// Only run at startup. A second live process must not consume the first process's checkpoints,
@@ -81,25 +145,35 @@ extension Store {
         try recoverDrafts { draft in isRunning(draft.process) }
     }
 
+    // Called in the writer transaction which creates the recovery item. A folder with
+    // this display name, or an old recovery folder now shared, is not private.
+    func privateRecoveryNotebook() throws -> UUID {
+        if let raw = meta("recoveryNotebook"), let id = UUID(uuidString: raw),
+           let existing = notebook(id), existing.parentID == nil, existing.name == "Recovered Drafts",
+           try db.scalarInt("SELECT COUNT(*) FROM agent_grants WHERE notebook_id = ?", [id]) == 0 {
+            return id
+        }
+        let id = try createNotebook(name: "Recovered Drafts").id
+        try db.run("INSERT OR REPLACE INTO meta(key, value) VALUES('recoveryNotebook', ?)", [id])
+        return id
+    }
+
     private func recoverDrafts(isDraftActive: (EditorDraft) -> Bool) throws -> (recovered: [UUID], failed: Int) {
         try sync {
             let keys = try db.query("SELECT key FROM meta WHERE key GLOB 'draft:*'") { $0.string("key") }
             var recovered = [UUID](), failed = 0
-            var notebook = notebooks().first(where: { $0.name == "Recovered Drafts" && $0.parentID == nil })?.id
             for key in keys {
                 do {
-                    let result: (UUID, UUID)? = try db.transaction {
+                    let result: UUID? = try db.transaction {
                         guard let encoded = try db.first("SELECT value FROM meta WHERE key = ?", [key], { $0.string("value") }) else { return nil }
                         let draft = try JSON.decode(EditorDraft.self, encoded)
                         guard !isDraftActive(draft) else { return nil }
                         // Never overwrite a newer revision or place a private draft in a granted Inbox.
-                        let destination = try notebook ?? createNotebook(name: "Recovered Drafts").id
-                        let copy = try createNote(in: destination, title: draft.title,
-                                                  blocks: Validation.sanitizeBlocks(draft.blocks, regenerateIDs: true))
+                        let copy = try createRecoveryNote(title: draft.title, blocks: draft.blocks)
                         try db.run("DELETE FROM meta WHERE key = ?", [key])
-                        return (destination, copy.id)
+                        return copy.id
                     }
-                    if let result { notebook = result.0; recovered.append(result.1) }
+                    if let result { recovered.append(result) }
                 } catch {
                     // A damaged checkpoint cannot prevent launch or destroy any other checkpoint.
                     failed += 1

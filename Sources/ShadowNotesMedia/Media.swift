@@ -111,11 +111,26 @@ public final class ThumbnailService: @unchecked Sendable {
     private let memory = NSCache<NSString, NSImage>()
     private let queue = DispatchQueue(label: "shadownotes.thumbnails", qos: .utility, attributes: .concurrent)
     private let lock = NSLock()
-    private var inFlight: [String: [CheckedContinuation<NSImage?, Never>]] = [:]
+    private struct Flight: Hashable {
+        let key: String
+        let generation: UInt64
+    }
+    private var inFlight: [Flight: [CheckedContinuation<NSImage?, Never>]] = [:]
     private var generation: [UUID: UInt64] = [:]
     private var cachedKeys: [UUID: Set<String>] = [:]
 
-    public init(store: Store) {
+    typealias Renderer = @Sendable (URL, Attachment, Int) -> CGImage?
+    private let renderer: Renderer
+
+    public convenience init(store: Store) {
+        self.init(store: store) { url, attachment, maxPixel in
+            Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
+                        contentType: attachment.contentType, filename: attachment.filename)
+        }
+    }
+
+    init(store: Store, renderer: @escaping Renderer) {
+        self.renderer = renderer
         self.store = store
         memory.countLimit = 400
         memory.totalCostLimit = 96 * 1024 * 1024
@@ -125,15 +140,16 @@ public final class ThumbnailService: @unchecked Sendable {
         store.paths.thumbnails.appendingPathComponent("\(id.uuidString)-\(size).jpg")
     }
 
-    public func cached(_ id: UUID, maxPixel: Int) -> NSImage? { memory.object(forKey: "\(id.uuidString)-\(maxPixel)" as NSString) }
+    public func cached(_ id: UUID, maxPixel: Int) -> NSImage? {
+        lock.withLock { memory.object(forKey: "\(id.uuidString)-\(maxPixel)" as NSString) }
+    }
 
     /// Purges cached thumbnails for one attachment from both memory and disk (for example after relinking).
     public func invalidate(_ attachmentID: UUID) {
-        let keys: Set<String> = lock.withLock {
+        lock.withLock {
             generation[attachmentID, default: 0] &+= 1
-            return cachedKeys.removeValue(forKey: attachmentID) ?? []
+            for key in cachedKeys.removeValue(forKey: attachmentID) ?? [] { memory.removeObject(forKey: key as NSString) }
         }
-        for key in keys { memory.removeObject(forKey: key as NSString) }
         let prefix = attachmentID.uuidString + "-"
         if let files = try? FileManager.default.contentsOfDirectory(at: store.paths.thumbnails, includingPropertiesForKeys: nil) {
             for url in files where url.lastPathComponent.hasPrefix(prefix) && url.pathExtension.lowercased() == "jpg" {
@@ -145,58 +161,58 @@ public final class ThumbnailService: @unchecked Sendable {
     /// Returns a thumbnail no larger than `maxPixel` on its longest side, or nil when none can be made.
     public func thumbnail(for attachment: Attachment, maxPixel: Int = 640) async -> NSImage? {
         let key = "\(attachment.id.uuidString)-\(maxPixel)"
-        if let hit = memory.object(forKey: key as NSString) { return hit }
-        return await withCheckedContinuation { continuation in
-            let startGen: UInt64? = lock.withLock {
+        guard !Task.isCancelled, maxPixel > 0 else { return nil }
+        let result: NSImage? = await withCheckedContinuation { continuation in
+            let start: Flight? = lock.withLock {
                 if let hit = memory.object(forKey: key as NSString) {
                     continuation.resume(returning: hit)
                     return nil
                 }
-                if var waiters = inFlight[key] {
-                    waiters.append(continuation)
-                    inFlight[key] = waiters
+                let flight = Flight(key: key, generation: generation[attachment.id] ?? 0)
+                if inFlight[flight] != nil {
+                    inFlight[flight]?.append(continuation)
                     return nil
                 }
-                inFlight[key] = [continuation]
-                return generation[attachment.id] ?? 0
+                inFlight[flight] = [continuation]
+                return flight
             }
-            guard let gen = startGen else { return }
+            guard let flight = start else { return }
             queue.async { [self] in
                 var resultImage: NSImage?
                 let disk = cacheURL(attachment.id, maxPixel)
-                if let image = NSImage(contentsOf: disk) {
+                // Linked originals can change between launches. Only read or
+                // persist disk caches for immutable notebook-owned content.
+                if attachment.storage == .copied, let image = NSImage(contentsOf: disk) {
                     resultImage = image
                 } else if let url = store.resolve(attachment).url,
-                          let cg = Self.render(url: url, category: attachment.category, maxPixel: maxPixel,
-                                               contentType: attachment.contentType, filename: attachment.filename) {
+                          let cg = renderer(url, attachment, maxPixel) {
                     let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
                     resultImage = image
                     let tmp = store.paths.thumbnails.appendingPathComponent(".\(key)-\(UUID().uuidString).tmp")
                     var wrote = false
-                    if let dest = CGImageDestinationCreateWithURL(tmp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+                    if attachment.storage == .copied,
+                       let dest = CGImageDestinationCreateWithURL(tmp as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
                         CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
                         wrote = CGImageDestinationFinalize(dest)
                     }
-                    let stillFresh = lock.withLock { (generation[attachment.id] ?? 0) == gen }
-                    if wrote && stillFresh {
-                        if Darwin.rename(tmp.path, disk.path) != 0 {
-                            try? FileManager.default.removeItem(at: tmp)
-                        }
-                    } else {
-                        try? FileManager.default.removeItem(at: tmp)
+                    let installed = lock.withLock {
+                        wrote && (generation[attachment.id] ?? 0) == flight.generation && Darwin.rename(tmp.path, disk.path) == 0
                     }
+                    if !installed, attachment.storage == .copied { try? FileManager.default.removeItem(at: tmp) }
                 }
                 let waiters: [CheckedContinuation<NSImage?, Never>] = lock.withLock {
-                    if let img = resultImage, (generation[attachment.id] ?? 0) == gen {
+                    if (generation[attachment.id] ?? 0) != flight.generation { resultImage = nil }
+                    if let img = resultImage {
                         let cost = max(1, Int(img.size.width * img.size.height) * 4)
                         memory.setObject(img, forKey: key as NSString, cost: cost)
                         cachedKeys[attachment.id, default: []].insert(key)
                     }
-                    return inFlight.removeValue(forKey: key) ?? []
+                    return inFlight.removeValue(forKey: flight) ?? []
                 }
                 for waiter in waiters { waiter.resume(returning: resultImage) }
             }
         }
+        return Task.isCancelled ? nil : result
     }
 
     static func render(url: URL, category: MediaCategory, maxPixel: Int, contentType: String? = nil, filename: String? = nil) -> CGImage? {
@@ -339,7 +355,7 @@ public final class MediaIndexer: @unchecked Sendable {
         get { lock.withLock { progressHandler } }
         set { lock.withLock { progressHandler = newValue } }
     }
-    /// When false, images are not OCR'd (the user can turn text recognition off in Settings → Privacy).
+    /// When false, images are not OCR'd (Settings → General → Search).
     private var ocrEnabled = true
     private var requested = false
     public var recognizesTextInImages: Bool {
@@ -392,16 +408,19 @@ public final class MediaIndexer: @unchecked Sendable {
             for a in batch {
                 if Task.isCancelled { return }
                 onProgress?(Progress(remaining: store.attachmentsNeedingTextCount(), isRunning: true))
-                guard let url = store.resolve(a).url else { store.setExtractedText(nil, status: .failed, for: a.id); continue }
+                guard let url = store.resolve(a).url else {
+                    guard store.setExtractedText(nil, status: .failed, for: a.id) else { return }
+                    continue
+                }
                 if a.pixelWidth == nil, a.category == .image || a.category == .pdf {
                     let info = await MediaInspector.inspect(a, at: url)
                     store.updateAttachmentMetadata(a.id, pixelWidth: info.pixelWidth, pixelHeight: info.pixelHeight, duration: info.duration)
                 }
-                if a.category == .image && !recognizesTextInImages { store.setExtractedText(nil, status: .unsupported, for: a.id); continue }
+                if a.category == .image && !recognizesTextInImages { return }
                 let result = TextExtractor.extract(url: url, category: a.category)
                 if Task.isCancelled { return }
                 if a.category == .image && !recognizesTextInImages { continue }
-                store.setExtractedText(result.text, status: result.status, for: a.id)
+                guard store.setExtractedText(result.text, status: result.status, for: a.id, source: url) else { return }
                 await Task.yield()
             }
         }

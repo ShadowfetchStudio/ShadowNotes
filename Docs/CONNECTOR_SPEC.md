@@ -64,7 +64,10 @@ Supported protocol revisions: `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03
 - Tool results contain `content` (one text item holding the JSON), `structuredContent` (the same JSON as an
   object) and `isError`. A failed tool call is `isError: true` with `structuredContent.error.code` set.
 - After `initialize` / `server/discover` the helper makes one real `shadownotes_status` call so that ShadowNotes
-  records a genuine handshake and the client's name and version. ShadowNotes shows "Connected" only after that.
+  records a genuine handshake and, when safe, the client's name and version. The helper sends the
+  initialization reply first, then performs this bounded local check before reading the next message.
+  Connected requires that handshake followed by a successful notebook list or search. Tool discovery
+  alone leaves the connection at Setup needed.
 - If ShadowNotes is not running, the MCP server still starts and answers `tools/list`; tool calls return a clear
   `unavailable` error and work again as soon as the app is back. The helper never launches the app by itself.
 
@@ -95,10 +98,13 @@ running, `4` token rejected (missing, invalid, revoked, expired), `5` not permit
   It is shown once. ShadowNotes stores only a salted SHA-256 hash.
 - Permission levels: **Read only** (default) → **Propose** → **Write with approval**. Each level includes the
   ones before it. Even the highest level only creates suggestions that the user approves.
-- Scope: an explicit list of shared notebooks, plus optionally the Inbox. Default is nothing shared.
+- Scope consists of explicitly selected notebooks, individual items and optionally the Inbox. Nothing is
+  shared by default. Child notebooks require their own grants. Moving a notebook under a shared parent
+  does not make it accessible. A separate item grant continues to follow that item.
 - IDs outside the scope answer `not_found`, exactly like IDs that do not exist. Search never returns or counts
   out-of-scope items. Items in the Trash are invisible.
-- Revoke, pause, expiry and scope changes apply to the very next request.
+- Revoke, pause, expiry and scope changes apply to the next request. The service also rechecks current
+  access before disclosing results or committing proposals. Revocation cannot recall data already sent.
 - No tool changes permissions, and nothing an agent reads can change them. Note and attachment text is data.
 - Rate limit: 120 requests per minute per connection (token bucket). At most 50 pending suggestions per connection.
 - Activity log: time, connection, tool, a generic summary, success or error code. Never queries, titles or content.
@@ -124,7 +130,9 @@ running, `4` token rejected (missing, invalid, revoked, expired), `5` not permit
 Full JSON Schemas: run `shadownotes-agent tools`, or call MCP `tools/list`.
 
 Write tools accept an `idempotencyKey` (≤100 characters). Repeating a call with the same key returns the original
-suggestion instead of creating a second one.
+suggestion instead of creating a second one. Removing a rejected or undone entry from history deletes
+the payload. A local receipt keeps the decision, dates, identifiers, kind and a digest of the retry key so that
+a retry cannot requeue the suggestion. Deleting the connection clears its receipts.
 
 ### Deliberately not offered
 

@@ -8,7 +8,7 @@ public struct StorageError: Error, LocalizedError, Equatable {
     public var errorDescription: String? { message }
 
     public static func notFound(_ what: String) -> StorageError { StorageError("not_found", "\(what) could not be found.") }
-    public static let diskFull = StorageError("disk_full", "Your disk is full. Free up some space and try again; nothing was lost.")
+    public static let diskFull = StorageError("disk_full", "Your disk is full. Free up some space and retry the operation.")
 }
 
 public enum SQLValue: Equatable {
@@ -43,7 +43,7 @@ public struct Row {
     public func bool(_ name: String) -> Bool { sqlite3_column_int64(stmt, index(name)) != 0 }
     public func string(_ name: String) -> String {
         guard let c = sqlite3_column_text(stmt, index(name)) else { return "" }
-        return String(cString: c)
+        return String(decoding: UnsafeBufferPointer(start: c, count: Int(sqlite3_column_bytes(stmt, index(name)))), as: UTF8.self)
     }
     public func optString(_ name: String) -> String? { isNull(name) ? nil : string(name) }
     public func optInt(_ name: String) -> Int? { isNull(name) ? nil : int(name) }
@@ -76,8 +76,32 @@ public final class Database {
         guard sqlite3_open_v2(path, &handle, flags, nil) == SQLITE_OK else {
             let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "unknown error"
             sqlite3_close(handle)
+            handle = nil
             throw StorageError("database_open_failed", "The notebook database could not be opened (\(message)).")
         }
+        // Earlier libraries can contain both composed and decomposed tags.
+        // Match Swift's String identity on both the writer and search reader
+        // without rewriting an existing library or changing the schema.
+        let collation = sqlite3_create_collation(handle, "SN_UNICODE", SQLITE_UTF8, nil) { _, na, a, nb, b in
+            let left = String(decoding: UnsafeRawBufferPointer(start: a, count: Int(na)), as: UTF8.self)
+            let right = String(decoding: UnsafeRawBufferPointer(start: b, count: Int(nb)), as: UTF8.self)
+            if left == right { return 0 }
+            return left < right ? -1 : 1
+        }
+        guard collation == SQLITE_OK else { throw error(collation) }
+        // Mixed symbol searches cannot use unicode61. Match their snippets'
+        // Unicode comparison on both the writer and the read-only connection.
+        let contains = sqlite3_create_function_v2(handle, "sn_contains", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC, nil, { context, _, args in
+            guard let args, let text = sqlite3_value_text(args[0]), let term = sqlite3_value_text(args[1]) else {
+                sqlite3_result_int(context, 0)
+                return
+            }
+            let body = String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_value_bytes(args[0]))), as: UTF8.self)
+            let needle = String(decoding: UnsafeBufferPointer(start: term, count: Int(sqlite3_value_bytes(args[1]))), as: UTF8.self)
+            let match = body.range(of: needle, options: [.caseInsensitive, .diacriticInsensitive])
+            sqlite3_result_int(context, match == nil ? 0 : 1)
+        }, nil, nil, nil)
+        guard contains == SQLITE_OK else { throw error(contains) }
         sqlite3_busy_timeout(handle, 5_000)
         if !readOnly {
             try exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
@@ -97,7 +121,7 @@ public final class Database {
         let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "closed"
         if rc == SQLITE_FULL { return .diskFull }
         if rc == SQLITE_CORRUPT || rc == SQLITE_NOTADB {
-            return StorageError("database_corrupt", "The notebook database appears damaged (\(message)). Restore from a backup in Settings → Storage & Backups.")
+            return StorageError("database_corrupt", "The notebook database appears damaged (\(message)). Preserve the entire library folder. Restore a trusted backup into a separate folder.")
         }
         return StorageError("database_error", "Database error: \(message)")
     }
@@ -125,7 +149,9 @@ public final class Database {
             case .null: rc = sqlite3_bind_null(stmt, idx)
             case .int(let v): rc = sqlite3_bind_int64(stmt, idx, v)
             case .double(let v): rc = sqlite3_bind_double(stmt, idx, v)
-            case .text(let v): rc = sqlite3_bind_text(stmt, idx, v, -1, SQLITE_TRANSIENT)
+            case .text(let v):
+                guard let bytes = Int32(exactly: v.utf8.count) else { throw error(SQLITE_TOOBIG) }
+                rc = sqlite3_bind_text(stmt, idx, v, bytes, SQLITE_TRANSIENT)
             case .blob(let v): rc = v.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32(v.count), SQLITE_TRANSIENT) }
             }
             guard rc == SQLITE_OK else { throw error(rc) }
@@ -170,12 +196,25 @@ public final class Database {
         throw error(rc)
     }
 
+    var totalChanges: Int64? { handle.map { sqlite3_total_changes64($0) } }
+
     public var changes: Int { Int(sqlite3_changes(handle)) }
+
+    /// Pin related reads to one WAL snapshot without reserving the writer.
+    /// A surrounding transaction already provides a consistent view of its own edits.
+    func readSnapshot<T>(_ body: () throws -> T) throws -> T {
+        if isInTransaction { return try body() }
+        return try transaction(begin: "BEGIN DEFERRED", body)
+    }
 
     /// Runs `body` atomically. Nested calls use savepoints so inner failures roll back only their part.
     public func transaction<T>(_ body: () throws -> T) throws -> T {
+        try transaction(begin: "BEGIN IMMEDIATE", body)
+    }
+
+    private func transaction<T>(begin: String, _ body: () throws -> T) throws -> T {
         let name = "sp\(transactionDepth)"
-        try exec(transactionDepth == 0 ? "BEGIN IMMEDIATE" : "SAVEPOINT \(name)")
+        try exec(transactionDepth == 0 ? begin : "SAVEPOINT \(name)")
         let outermost = transactionDepth == 0
         transactionDepth += 1
         var committed = false

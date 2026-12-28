@@ -9,6 +9,26 @@ import UniformTypeIdentifiers
 @testable import ShadowNotesUI
 
 final class DesktopPetAndMediaStressTests: XCTestCase {
+    @MainActor
+    func testReducedMotionIsStationaryAndKeepsTheTargetUnderThePointer() {
+        let controller = DesktopPetController(config: .init(enabled: false))
+        let screen = CGRect(x: -1920, y: 30, width: 1920, height: 1050)
+        controller.stepMovement(dt: 1.0 / 30, bounds: screen, reduceMotion: true)
+        let anchor = controller.xPosition, frame = controller.frameIndex
+        for _ in 0..<65 {
+            controller.stepMovement(dt: 1.0 / 30, bounds: screen, reduceMotion: true)
+            XCTAssertEqual(controller.frameIndex, frame)
+        }
+        XCTAssertEqual(controller.xPosition, anchor)
+        XCTAssertEqual(controller.frameIndex, frame)
+        controller.stepMovement(dt: 1.0 / 30, bounds: CGRect(x: 0, y: 20, width: 1280, height: 700), reduceMotion: true)
+        XCTAssertGreaterThanOrEqual(controller.xPosition, 0)
+        XCTAssertEqual(controller.yPosition, 22)
+        controller.setHovered(true)
+        let hoverX = controller.xPosition
+        for _ in 0..<180 { controller.stepMovement(dt: 1.0 / 30, bounds: CGRect(x: 0, y: 20, width: 1280, height: 700), reduceMotion: false) }
+        XCTAssertEqual(controller.xPosition, hoverX)
+    }
 
     // MARK: - Broad Picture Format Sniffing
 

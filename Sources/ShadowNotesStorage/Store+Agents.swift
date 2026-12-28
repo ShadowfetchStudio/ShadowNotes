@@ -12,6 +12,17 @@ public struct ProposalSelection: Equatable, Sendable {
     }
 }
 
+extension AgentClient {
+    /// Authentication activity can change while a settings sheet is open.
+    public func hasSameSettings(as other: AgentClient) -> Bool {
+        id == other.id && name == other.name && permission == other.permission &&
+        isPaused == other.isPaused && expiresAt == other.expiresAt && revokedAt == other.revokedAt &&
+        sendsDataOffDevice == other.sendsDataOffDevice && includesInbox == other.includesInbox &&
+        allowsBinary == other.allowsBinary && Set(notebookIDs) == Set(other.notebookIDs) &&
+        Set(itemIDs) == Set(other.itemIDs)
+    }
+}
+
 extension Store {
     // MARK: - Clients and credentials
 
@@ -89,9 +100,14 @@ extension Store {
     }
 
     /// Updates name, permission, scope, pause and expiry. Only the user interface calls this; no agent tool can.
-    public func updateAgentClient(_ client: AgentClient) throws {
+    public func updateAgentClient(_ client: AgentClient, expected: AgentClient? = nil) throws {
         try sync {
             try db.transaction {
+                guard let current = agentClient(client.id), !current.isRevoked else { throw StorageError.notFound("That agent") }
+                if let expected, !current.hasSameSettings(as: expected) {
+                    throw StorageError("revision_conflict", "Permissions changed elsewhere. Reload before saving.")
+                }
+                guard !Validation.cleanTitle(client.name).isEmpty else { throw StorageError("invalid_argument", "Give the agent a name.") }
                 try db.run("UPDATE agent_clients SET name = ?, permission = ?, paused = ?, expires_at = ?, off_device = ?, includes_inbox = ?, allows_binary = ? WHERE id = ?",
                            [Validation.cleanTitle(client.name), client.permission.rawValue, client.isPaused, client.expiresAt, client.sendsDataOffDevice, client.includesInbox, client.allowsBinary && client.permission >= .propose, client.id])
                 try writeGrants(client)
@@ -103,26 +119,36 @@ extension Store {
     /// Issues a fresh token and invalidates the previous one.
     public func rotateAgentToken(_ id: UUID) throws -> String {
         try sync {
-            guard agentClient(id) != nil else { throw StorageError.notFound("That agent") }
+            guard let existing = agentClient(id), !existing.isRevoked else { throw StorageError.notFound("That agent") }
             let token = try Self.randomToken(), salt = UUID().uuidString
-            try db.run("UPDATE agent_clients SET token_hash = ?, token_salt = ?, revoked_at = NULL, query_verified = 0, last_handshake_at = NULL WHERE id = ?", [Self.hash(token: token, salt: salt), salt, id])
+            try db.run("UPDATE agent_clients SET token_hash = ?, token_salt = ?, query_verified = 0, last_handshake_at = NULL, last_client_info = NULL WHERE id = ? AND revoked_at IS NULL", [Self.hash(token: token, salt: salt), salt, id])
+            guard db.changes == 1 else { throw StorageError.notFound("That agent") }
             notify([.agents])
             return token
         }
     }
 
     /// Revokes immediately: the very next request with this client's token is refused. Its proposals stay visible.
-    public func revokeAgentClient(_ id: UUID) {
-        sync { try? db.run("UPDATE agent_clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", [now(), id]); notify([.agents]) }
+    @discardableResult public func revokeAgentClient(_ id: UUID) -> Bool {
+        sync {
+            do {
+                try db.run("UPDATE agent_clients SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", [now(), id])
+                guard db.changes == 1 || agentClient(id)?.isRevoked == true else { return false }
+                notify([.agents])
+                return true
+            } catch { return false }
+        }
     }
 
-    public func deleteAgentClient(_ id: UUID) {
+    @discardableResult public func deleteAgentClient(_ id: UUID) -> Bool {
         sync {
-            try? db.transaction {
+            guard (try? db.transaction { () throws -> Void in
                 try db.run("DELETE FROM agent_grants WHERE client_id = ?", [id])
+                try db.run("DELETE FROM meta WHERE key GLOB ?", ["receipt:" + id.uuidString + ":*"])
                 try db.run("DELETE FROM agent_clients WHERE id = ?", [id])
-            }
+            }) != nil else { return false }
             notify([.agents])
+            return true
         }
     }
 
@@ -138,6 +164,32 @@ extension Store {
             if client.isRevoked { return .revoked }
             if client.isExpired(at: now()) { return .expired }
             return .valid(withGrants(client))
+        }
+    }
+
+    /// Only the short commit/response boundary is serialized. Parsing, searching
+    /// and reading attachments must not prevent a user from revoking a connection.
+    package func withCurrentAgentAccess<T>(token: String, client: AgentClient, readRevision: UInt64,
+                                           _ body: () throws -> T) throws -> T {
+        try sync {
+            try db.transaction {
+                switch authenticate(token: token) {
+                case .invalid: throw StorageError("unauthorized", "This connection is no longer valid.")
+                case .revoked: throw StorageError("revoked", "Access for this connection was revoked.")
+                case .expired: throw StorageError("expired", "This connection has expired.")
+                case .valid(let current):
+                    guard !current.isPaused else { throw StorageError("paused", "This connection is paused.") }
+                    guard current.id == client.id, current.permission == client.permission,
+                          current.allowsBinary == client.allowsBinary,
+                          accessScope(for: current) == accessScope(for: client) else {
+                        throw StorageError("forbidden", "Sharing settings changed. Reload the shared notebooks and try again.")
+                    }
+                    guard agentReadRevision == readRevision else {
+                        throw StorageError("unavailable", "The workspace changed during this request. Try again.")
+                    }
+                    return try body()
+                }
+            }
         }
     }
 
@@ -186,7 +238,13 @@ extension Store {
         }
     }
 
-    public func clearAgentActivity() { sync { try? db.run("DELETE FROM agent_activity"); notify([.agents]) } }
+    /// Includes retained entries for deleted clients and requests without a client.
+    public func clearAgentActivity() throws {
+        try sync {
+            try db.run("DELETE FROM agent_activity")
+            notify([.agents])
+        }
+    }
 
     // MARK: - Proposals
 
@@ -214,8 +272,40 @@ extension Store {
         sync { (try? db.first("SELECT * FROM proposals WHERE id = ?", [id]) { Self.proposal($0) }) ?? nil }
     }
 
+    // A removed rejection or Undo must still deduplicate retries. Keep only the
+    // decision metadata, not the original payload, raw key, client name or targets.
+    private static func receiptKey(_ client: UUID, _ key: String) -> String {
+        "receipt:" + client.uuidString + ":" + hash(token: key, salt: client.uuidString)
+    }
+
+    private func previousDecision(_ client: UUID, key: String) throws -> Proposal? {
+        if let previous = try db.first("SELECT * FROM proposals WHERE client_id = ? AND idempotency_key = ?", [client, key], { Self.proposal($0) }) ?? nil {
+            return previous
+        }
+        guard let value = try db.first("SELECT value FROM meta WHERE key = ?", [Self.receiptKey(client, key)], { $0.string("value") }) else { return nil }
+        return try JSON.decode(Proposal.self, value)
+    }
+
     public func proposal(clientID: UUID, idempotencyKey: String) -> Proposal? {
-        sync { (try? db.first("SELECT * FROM proposals WHERE client_id = ? AND idempotency_key = ?", [clientID, idempotencyKey]) { Self.proposal($0) }) ?? nil }
+        sync { try? previousDecision(clientID, key: idempotencyKey) }
+    }
+
+    public var reviewProposalCount: Int {
+        sync { (try? db.scalarInt("SELECT COUNT(*) FROM proposals WHERE status IN ('pending','conflict')")) ?? 0 }
+    }
+
+    /// Prioritize actionable decisions before limiting history. Preserve the
+    /// existing chronological API for connector clients.
+    public func proposalsForReview(limit: Int) throws -> [Proposal] {
+        try sync {
+            try db.query("""
+                SELECT * FROM proposals
+                ORDER BY status IN ('pending','conflict') DESC, created_at DESC, rowid DESC LIMIT ?
+                """, [max(0, limit)]) { row in
+                guard let p = Self.proposal(row) else { throw StorageError("record_corrupt", "A suggestion could not be read.") }
+                return p
+            }
+        }
     }
 
     public var pendingProposalCount: Int { sync { (try? db.scalarInt("SELECT COUNT(*) FROM proposals WHERE status = 'pending'")) ?? 0 } }
@@ -224,41 +314,63 @@ extension Store {
     /// When `maxPending` is supplied, the pending-proposal quota is enforced atomically *after* idempotency deduplication.
     public func submitProposal(_ proposal: Proposal, maxPending: Int? = nil) throws -> Proposal {
         try sync {
-            if let key = proposal.idempotencyKey,
-               let existing = try db.first("SELECT * FROM proposals WHERE client_id = ? AND idempotency_key = ?", [proposal.clientID, key], { Self.proposal($0) }) ?? nil {
-                return existing
-            }
-            if let maxPending {
-                let current = try db.scalarInt("SELECT COUNT(*) FROM proposals WHERE client_id = ? AND status = 'pending'", [proposal.clientID])
-                guard current < maxPending else {
-                    throw StorageError("rate_limited", "\(maxPending) suggestions from this connection are still waiting for the user. Wait until some are reviewed.")
+            try db.transaction {
+                if let key = proposal.idempotencyKey,
+                   let existing = try previousDecision(proposal.clientID, key: key) {
+                    return existing
                 }
+                if let maxPending {
+                    let current = try db.scalarInt("SELECT COUNT(*) FROM proposals WHERE client_id = ? AND status = 'pending'", [proposal.clientID])
+                    guard current < maxPending else {
+                        throw StorageError("rate_limited", "\(maxPending) suggestions from this connection are still waiting for the user. Wait until some are reviewed.")
+                    }
+                }
+                try db.run("""
+                    INSERT INTO proposals(id, client_id, client_name, kind, status, created_at, target_notebook_id, target_item_id, base_revision, payload, idempotency_key)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """, [proposal.id, proposal.clientID, proposal.clientName, proposal.kind.rawValue, ProposalStatus.pending.rawValue, now(),
+                          proposal.targetNotebookID, proposal.targetItemID, proposal.baseRevision, try JSON.string(proposal.payload), proposal.idempotencyKey])
+                notify([.proposals])
+                return self.proposal(proposal.id) ?? proposal
             }
-            try db.run("""
-                INSERT INTO proposals(id, client_id, client_name, kind, status, created_at, target_notebook_id, target_item_id, base_revision, payload, idempotency_key)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                """, [proposal.id, proposal.clientID, proposal.clientName, proposal.kind.rawValue, ProposalStatus.pending.rawValue, now(),
-                      proposal.targetNotebookID, proposal.targetItemID, proposal.baseRevision, try JSON.string(proposal.payload), proposal.idempotencyKey])
-            notify([.proposals])
-            return self.proposal(proposal.id) ?? proposal
         }
     }
 
     private func finish(_ id: UUID, status: ProposalStatus, result: ProposalResult? = nil, detail: String? = nil, payload: ProposalPayload? = nil) throws {
         try db.run("UPDATE proposals SET status = ?, decided_at = ?, result = COALESCE(?, result), status_detail = ?, payload = COALESCE(?, payload) WHERE id = ?",
                    [status.rawValue, now(), try result.map { try JSON.string($0) }, detail, try payload.map { try JSON.string($0) }, id])
+        guard db.changes == 1 else { throw StorageError.notFound("That suggestion") }
     }
 
     public func rejectProposal(_ id: UUID) throws {
         try sync {
-            guard let p = proposal(id), p.status == .pending || p.status == .conflict else { throw StorageError("invalid_state", "That suggestion was already handled.") }
-            try finish(id, status: .rejected)
+            try db.transaction {
+                guard let p = proposal(id), p.status == .pending || p.status == .conflict else { throw StorageError("invalid_state", "That suggestion was already handled.") }
+                try finish(id, status: .rejected)
+            }
             notify([.proposals])
         }
     }
 
-    public func deleteProposal(_ id: UUID) {
-        sync { try? db.run("DELETE FROM proposals WHERE id = ? AND status != 'pending'", [id]); notify([.proposals]) }
+    @discardableResult public func deleteProposal(_ id: UUID) -> Bool {
+        sync {
+            do {
+                try db.transaction {
+                    guard let p = proposal(id), p.status == .rejected || p.status == .undone else {
+                        throw StorageError("invalid_state", "Only rejected or undone suggestions can be removed.")
+                    }
+                    if let key = p.idempotencyKey, agentClient(p.clientID) != nil {
+                        let receipt = Proposal(id: id, clientID: p.clientID, clientName: "", kind: p.kind, status: p.status,
+                                               createdAt: p.createdAt, decidedAt: p.decidedAt, payload: ProposalPayload())
+                        try db.run("INSERT INTO meta(key,value) VALUES(?,?)", [Self.receiptKey(p.clientID, key), try JSON.string(receipt)])
+                    }
+                    try db.run("DELETE FROM proposals WHERE id = ?", [id])
+                    guard db.changes == 1 else { throw StorageError.notFound("That suggestion") }
+                }
+                notify([.proposals])
+                return true
+            } catch { return false }
+        }
     }
 
     /// Applies a proposal through the same validated mutation path the UI uses, in a single transaction.
@@ -268,7 +380,15 @@ extension Store {
     /// A note that changed since the agent read it is never overwritten: the proposal becomes `.conflict` instead.
     @discardableResult
     public func acceptProposal(_ id: UUID, edited: ProposalPayload? = nil, selection: ProposalSelection = ProposalSelection()) throws -> Proposal {
-        try sync { try self.acceptProposalLocked(id, edited: edited, selection: selection) }
+        // Read the pending state under the same writer lock as the mutation.
+        // A conflict is a durable decision, so report it only after commit.
+        let decision = try sync {
+            try db.transaction { try acceptProposalLocked(id, edited: edited, selection: selection) }
+        }
+        if decision.status == .conflict {
+            throw StorageError("revision_conflict", decision.statusDetail ?? "This suggestion needs review.")
+        }
+        return decision
     }
 
     private func acceptProposalLocked(_ id: UUID, edited: ProposalPayload?, selection: ProposalSelection) throws -> Proposal {
@@ -277,74 +397,92 @@ extension Store {
         var result = ProposalResult()
         var partial = false
         var conflict: String?
-        try db.transaction { () throws -> Void in
-                switch p.kind {
-                case .newNote:
-                    let notebook = p.targetNotebookID.flatMap { notebook($0) }?.id
-                    let note = try createNote(in: notebook, title: payload.title ?? "", blocks: try Validation.sanitizeBlocks(payload.blocks ?? [], regenerateIDs: true),
-                                              provenance: .agent, sourceName: p.clientName, tags: payload.tags ?? [])
+        func apply() throws {
+            if let destination = p.targetNotebookID, notebook(destination) == nil {
+                conflict = "The destination notebook was removed. Nothing was added to the Inbox."
+                return
+            }
+            switch p.kind {
+            case .newNote:
+                let notebook = p.targetNotebookID
+                let note = try createNote(in: notebook, title: payload.title ?? "", blocks: try Validation.sanitizeBlocks(payload.blocks ?? [], regenerateIDs: true),
+                                          provenance: .agent, sourceName: p.clientName, tags: payload.tags ?? [])
+                result.createdItemID = note.id
+            case .editNote:
+                guard let target = p.targetItemID, let current = item(target), current.kind == .note, current.trashedAt == nil else {
+                    conflict = "The note this change was for no longer exists."; return
+                }
+                guard current.revision == p.baseRevision else {
+                    conflict = "You changed “\(current.displayTitle)” after \(p.clientName) read it. Nothing was overwritten."; return
+                }
+                let ops = payload.patch ?? []
+                if let selected = selection.patchIndices, selected.isEmpty || !selected.isSubset(of: ops.indices) {
+                    throw StorageError("invalid_argument", "Select one or more changes from this suggestion.")
+                }
+                guard !ops.isEmpty else { throw StorageError("invalid_argument", "There are no changes to apply.") }
+                partial = selection.patchIndices.map { $0.count < ops.count } ?? false
+                do {
+                    let outcome = try NotePatch.apply(ops, selected: selection.patchIndices, title: current.title, blocks: try blocks(of: target))
+                    result.preEditRevisionID = try snapshot(current, reason: "Before a change from \(p.clientName)")
+                    try saveNote(target, title: outcome.title, blocks: outcome.blocks, expectedRevision: current.revision)
+                } catch let e as ValidationError where e.code == "block_not_found" {
+                    conflict = e.message
+                }
+            case .boardChanges:
+                guard let target = p.targetItemID, let board = item(target), board.kind == .board, board.trashedAt == nil else {
+                    conflict = "The board these ideas were for no longer exists."; return
+                }
+                let doc = try boardDocument(target)
+                var nodes = (payload.nodes ?? []).filter { selection.nodeIDs?.contains($0.id) ?? true }
+                let existingIDs = Set(doc.nodes.map(\.id))
+                nodes = nodes.filter { !existingIDs.contains($0.id) }
+                Self.placeClear(&nodes, of: doc.nodes, anchor: payload.anchorNodeID)
+                let maxZ = doc.nodes.map(\.z).max() ?? 0
+                for i in nodes.indices { nodes[i].provenance = .agent; nodes[i].z = maxZ + 1 + i }
+                let available = existingIDs.union(nodes.map(\.id))
+                let edges = (payload.edges ?? []).filter { (selection.edgeIDs?.contains($0.id) ?? true) && available.contains($0.from) && available.contains($0.to) && $0.from != $0.to }
+                // Proposals add connections. Reusing an existing ID would replace
+                // the user's edge and cause Undo to delete it.
+                let edgeIDs = Set(edges.map(\.id))
+                guard edgeIDs.isDisjoint(with: doc.edges.map(\.id)), edgeIDs.count == edges.count else {
+                    throw StorageError("invalid_argument", "A suggested connection already exists on this board.")
+                }
+                guard !nodes.isEmpty || !edges.isEmpty else {
+                    throw StorageError("invalid_argument", "Select a card or a connection with both cards available.")
+                }
+                partial = nodes.count < (payload.nodes?.count ?? 0) || edges.count < (payload.edges?.count ?? 0)
+                try writeBoardChange(BoardChange(upsertNodes: nodes, upsertEdges: edges), boardID: target)
+                try touch(target)
+                try markBoardForIndexing(target)
+                result.createdNodeIDs = nodes.map(\.id)
+                result.createdEdgeIDs = edges.map(\.id)
+            case .attachment:
+                guard let attachmentID = payload.attachmentID, let a = attachment(attachmentID) else { conflict = "The file for this suggestion is no longer available."; return }
+                let block = ContentBlock(kind: a.category.blockKind, attachmentID: a.id, caption: "")
+                if let target = p.targetItemID {
+                    guard let current = item(target), current.kind == .note, current.trashedAt == nil else {
+                        conflict = "The note this file was for no longer exists."; return
+                    }
+                    result.preEditRevisionID = try snapshot(current, reason: "Before a file from \(p.clientName)")
+                    try saveNote(target, blocks: try blocks(of: target) + [block])
+                } else {
+                    let notebook = p.targetNotebookID
+                    let note = try createNote(in: notebook, title: payload.title ?? a.filename, blocks: [block], provenance: .agent, sourceName: p.clientName)
                     result.createdItemID = note.id
-                case .editNote:
-                    guard let target = p.targetItemID, let current = item(target), current.kind == .note, current.trashedAt == nil else {
-                        conflict = "The note this change was for no longer exists."; return
-                    }
-                    guard current.revision == p.baseRevision else {
-                        conflict = "You changed “\(current.displayTitle)” after \(p.clientName) read it. Nothing was overwritten."; return
-                    }
-                    let ops = payload.patch ?? []
-                    partial = selection.patchIndices.map { $0.count < ops.count } ?? false
-                    do {
-                        let outcome = try NotePatch.apply(ops, selected: selection.patchIndices, title: current.title, blocks: try blocks(of: target))
-                        result.preEditRevisionID = try snapshot(current, reason: "Before a change from \(p.clientName)")
-                        try saveNote(target, title: outcome.title, blocks: outcome.blocks, expectedRevision: current.revision)
-                    } catch let e as ValidationError where e.code == "block_not_found" {
-                        conflict = e.message
-                    }
-                case .boardChanges:
-                    guard let target = p.targetItemID, let board = item(target), board.kind == .board, board.trashedAt == nil else {
-                        conflict = "The board these ideas were for no longer exists."; return
-                    }
-                    let doc = try boardDocument(target)
-                    var nodes = (payload.nodes ?? []).filter { selection.nodeIDs?.contains($0.id) ?? true }
-                    let existingIDs = Set(doc.nodes.map(\.id))
-                    nodes = nodes.filter { !existingIDs.contains($0.id) }
-                    Self.placeClear(&nodes, of: doc.nodes, anchor: payload.anchorNodeID)
-                    let maxZ = doc.nodes.map(\.z).max() ?? 0
-                    for i in nodes.indices { nodes[i].provenance = .agent; nodes[i].z = maxZ + 1 + i }
-                    let available = existingIDs.union(nodes.map(\.id))
-                    let edges = (payload.edges ?? []).filter { (selection.edgeIDs?.contains($0.id) ?? true) && available.contains($0.from) && available.contains($0.to) && $0.from != $0.to }
-                    partial = nodes.count < (payload.nodes?.count ?? 0) || edges.count < (payload.edges?.count ?? 0)
-                    try writeBoardChange(BoardChange(upsertNodes: nodes, upsertEdges: edges), boardID: target)
-                    try touch(target)
-                    dirtyIndexItems.insert(target)
-                    result.createdNodeIDs = nodes.map(\.id)
-                    result.createdEdgeIDs = edges.map(\.id)
-                case .attachment:
-                    guard let attachmentID = payload.attachmentID, let a = attachment(attachmentID) else { conflict = "The file for this suggestion is no longer available."; return }
-                    let block = ContentBlock(kind: a.category.blockKind, attachmentID: a.id, caption: "")
-                    if let target = p.targetItemID {
-                        guard let current = item(target), current.kind == .note, current.trashedAt == nil else {
-                            conflict = "The note this file was for no longer exists."; return
-                        }
-                        result.preEditRevisionID = try snapshot(current, reason: "Before a file from \(p.clientName)")
-                        try saveNote(target, blocks: try blocks(of: target) + [block])
-                    } else {
-                        let notebook = p.targetNotebookID.flatMap { notebook($0) }?.id
-                        let note = try createNote(in: notebook, title: payload.title ?? a.filename, blocks: [block], provenance: .agent, sourceName: p.clientName)
-                        result.createdItemID = note.id
-                    }
-                }
-                if conflict == nil {
-                    try finish(id, status: partial ? .partiallyAccepted : .accepted, result: result, payload: edited)
                 }
             }
-            if let conflict {
-                try finish(id, status: .conflict, detail: conflict)
-                notify([.proposals])
-                throw StorageError("revision_conflict", conflict)
-            }
+        }
+        try apply()
+        if let conflict {
+            try finish(id, status: .conflict, detail: conflict)
+            notify([.proposals])
+        } else {
+            result.appliedRevision = (result.createdItemID ?? p.targetItemID).flatMap { item($0)?.revision }
+            try finish(id, status: partial ? .partiallyAccepted : .accepted, result: result, payload: edited)
             notify([.proposals, .items, .content], items: [result.createdItemID, p.targetItemID].compactMap { $0 }, source: "proposal")
-            return proposal(id) ?? p
+        }
+        guard let decision = proposal(id) else { throw StorageError.notFound("That suggestion") }
+        return decision
     }
 
     /// For an edit that hit a conflict: keeps the agent's work without touching the changed note by saving the patched result as a new note.
@@ -361,9 +499,12 @@ extension Store {
                     if let outcome = try? NotePatch.apply([op], title: title, blocks: blocks) { title = outcome.title; blocks = outcome.blocks }
                     else { blocks.append(contentsOf: op.blocks) }
                 }
-                let note = try createNote(in: current.notebookID, title: (title.isEmpty ? "Untitled" : title) + " (suggested by \(p.clientName))",
+                let annotated = (title.isEmpty ? "Untitled" : title) + " (suggested by \(p.clientName))"
+                let note = try createNote(in: current.notebookID, title: annotated.count > Limits.maxTitleLength ? title : annotated,
                                           blocks: try Validation.sanitizeBlocks(blocks, regenerateIDs: true), provenance: .agent, sourceName: p.clientName)
-                try finish(id, status: .accepted, result: ProposalResult(createdItemID: note.id), detail: "Saved as a separate note because the original changed.")
+                var result = ProposalResult(createdItemID: note.id)
+                result.appliedRevision = note.revision
+                try finish(id, status: .accepted, result: result, detail: "Saved as a separate note because the original changed.")
                 notify([.proposals, .items])
                 return proposal(id) ?? p
             }
@@ -373,20 +514,27 @@ extension Store {
     /// Reverses an accepted proposal as one transaction.
     public func undoProposal(_ id: UUID) throws {
         try sync {
-            guard let p = proposal(id), p.status == .accepted || p.status == .partiallyAccepted, let result = p.result else {
-                throw StorageError("invalid_state", "Only accepted suggestions can be undone.")
-            }
             try db.transaction {
-                if let created = result.createdItemID { trashItems([created]) }
+                guard let p = proposal(id), p.status == .accepted || p.status == .partiallyAccepted, let result = p.result else {
+                    throw StorageError("invalid_state", "Only accepted suggestions can be undone.")
+                }
+                // Legacy results can be undone only when the old operation's revision
+                // can be reconstructed. Otherwise keep the current working copy intact.
+                let expected = result.appliedRevision ?? (result.createdItemID == nil ? p.baseRevision.flatMap { $0 < Int.max ? $0 + 1 : nil } : 1)
+                guard let target = result.createdItemID ?? p.targetItemID,
+                      let current = item(target), current.trashedAt == nil, current.revision == expected else {
+                    throw StorageError("revision_conflict", "This item changed after you accepted the suggestion. Open it to review your edits before making further changes.")
+                }
+                if let created = result.createdItemID { try changeItems([created], action: .trash) }
                 if let board = p.targetItemID, !(result.createdNodeIDs.isEmpty && result.createdEdgeIDs.isEmpty) {
                     try writeBoardChange(BoardChange(deleteNodeIDs: result.createdNodeIDs, deleteEdgeIDs: result.createdEdgeIDs), boardID: board)
                     try touch(board)
-                    dirtyIndexItems.insert(board)
+                    try markBoardForIndexing(board)
                 }
                 if let revision = result.preEditRevisionID { try restoreRevision(revision) }
                 try finish(id, status: .undone)
+                notify([.proposals, .items, .content], items: [result.createdItemID ?? p.targetItemID].compactMap { $0 }, source: "proposal")
             }
-            notify([.proposals, .items, .content], items: [p.targetItemID].compactMap { $0 }, source: "proposal")
         }
     }
 

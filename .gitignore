@@ -4,6 +4,16 @@ DerivedData/
 *.xcodeproj
 .swiftpm/
 .DS_Store
+__pycache__/
+.env
+*.p12
+*.p8
+*.keychain-db
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.shadownotes
+ShadowNotes*Backup*.zip
 dist/
 *.xcresult
 .build-agent/

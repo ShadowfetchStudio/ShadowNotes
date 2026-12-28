@@ -4,31 +4,57 @@ import AppKit
 /// Shadowfetch Studio visual language: graphite and warm gold in the dark, ivory paper and clean ink in the light.
 /// Every color is dynamic, so views never branch on appearance themselves.
 public enum Theme {
-    static func dynamic(light: UInt32, dark: UInt32, lightHC: UInt32? = nil, darkHC: UInt32? = nil) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantDark]) != nil
-            let isHC = appearance.bestMatch(from: [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
-                                                   .accessibilityHighContrastVibrantLight, .accessibilityHighContrastVibrantDark]) != nil
-                && [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .accessibilityHighContrastVibrantLight, .accessibilityHighContrastVibrantDark].contains(appearance.name)
-            let hex = isDark ? (isHC ? (darkHC ?? dark) : dark) : (isHC ? (lightHC ?? light) : light)
-            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    struct Swatch {
+        let light: UInt32
+        let dark: UInt32
+        let lightHC: UInt32
+        let darkHC: UInt32
+
+        func resolve(isDark: Bool, increasedContrast: Bool) -> NSColor {
+            let hex = isDark ? (increasedContrast ? darkHC : dark) : (increasedContrast ? lightHC : light)
+            return NSColor(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
+                           blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
         }
+
+        var color: NSColor {
+            NSColor(name: nil) { appearance in
+                let dark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let high = [NSAppearance.Name.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+                            .accessibilityHighContrastVibrantLight, .accessibilityHighContrastVibrantDark].contains(appearance.name)
+                return resolve(isDark: dark, increasedContrast: high)
+            }
+        }
+    }
+
+    enum Variants {
+        static let accent = Swatch(light: 0x7A5514, dark: 0xE5BD76, lightHC: 0x573B08, darkHC: 0xF4D89F)
+        static let highlightedLink = Swatch(light: 0x573B08, dark: 0xF4D89F, lightHC: 0x382404, darkHC: 0xFFF4D5)
+        static let gold = Swatch(light: 0x9E6E1A, dark: 0xE5BD76, lightHC: 0x7A5514, darkHC: 0xF4D89F)
+        static let ink = Swatch(light: 0x1E2026, dark: 0xEAE6DD, lightHC: 0x000000, darkHC: 0xFFFFFF)
+        static let secondaryInk = Swatch(light: 0x4F4B44, dark: 0xB8B4AA, lightHC: 0x2B2924, darkHC: 0xE0DCD2)
+        static let tertiaryInk = Swatch(light: 0x645F57, dark: 0xA09C93, lightHC: 0x3D3A34, darkHC: 0xC9C5BC)
+        static let separator = Swatch(light: 0xDEDDD9, dark: 0x37383D, lightHC: 0x8C877C, darkHC: 0x77746D)
+    }
+
+    static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
+        Swatch(light: light, dark: dark, lightHC: light, darkHC: dark).color
     }
 
     public enum NS {
         /// Interactive accent. Warm gold on graphite; a deep bronze on ivory so it stays readable (≥ 4.5:1).
-        public static let accent = dynamic(light: 0x7A5514, dark: 0xE5BD76, lightHC: 0x573B08, darkHC: 0xF4D89F)
+        public static let accent = Variants.accent.color
         /// Decorative gold for fills and marks that do not carry text; darkened in light mode to meet 3:1 UI contrast.
-        public static let gold = dynamic(light: 0x9E6E1A, dark: 0xE5BD76, lightHC: 0x7A5514, darkHC: 0xF4D89F)
-        public static let paper = dynamic(light: 0xFBF8F1, dark: 0x17181C)
-        public static let sidebar = dynamic(light: 0xF1ECE1, dark: 0x101115)
-        public static let list = dynamic(light: 0xF7F3EA, dark: 0x1A1B20)
+        public static let gold = Variants.gold.color
+        public static let paper = dynamic(light: 0xFFFDF9, dark: 0x191A1E)
+        public static let sidebar = dynamic(light: 0xF1EFEB, dark: 0x151619)
+        public static let list = dynamic(light: 0xF8F7F4, dark: 0x1C1D21)
         public static let card = dynamic(light: 0xFFFFFF, dark: 0x1E2026)
-        public static let ink = dynamic(light: 0x1E2026, dark: 0xEAE6DD, lightHC: 0x000000, darkHC: 0xFFFFFF)
-        public static let secondaryInk = dynamic(light: 0x4F4B44, dark: 0xB8B4AA, lightHC: 0x2B2924, darkHC: 0xE0DCD2)
-        public static let tertiaryInk = dynamic(light: 0x645F57, dark: 0xA09C93, lightHC: 0x3D3A34, darkHC: 0xC9C5BC)
-        public static let separator = dynamic(light: 0xDDD6C5, dark: 0x2E3038, lightHC: 0x8C877C, darkHC: 0x77746D)
+        public static let ink = Variants.ink.color
+        public static let secondaryInk = Variants.secondaryInk.color
+        public static let tertiaryInk = Variants.tertiaryInk.color
+        public static let separator = Variants.separator.color
         public static let highlight = dynamic(light: 0xFBE5A0, dark: 0x6A5220)
+        static let highlightedLink = Variants.highlightedLink.color
         public static let codeBackground = dynamic(light: 0xF0EBDF, dark: 0x22242A)
         public static let selection = dynamic(light: 0xEADFC4, dark: 0x3A3324)
         public static let danger = dynamic(light: 0xA3302A, dark: 0xF08A80)
@@ -113,7 +139,7 @@ public enum Theme {
         public static func mono(_ size: CGFloat = 13.5) -> NSFont { .monospacedSystemFont(ofSize: size, weight: .regular) }
     }
 
-    public static let titleFont = SwiftUI.Font.system(size: 32, weight: .bold, design: .serif)
+    public static let titleFont = SwiftUI.Font.system(size: 28, weight: .bold)
     public static let cornerRadius: CGFloat = 12
     public static let textColumnWidth: CGFloat = 760
     public static let expandedTextColumnWidth: CGFloat = 1260

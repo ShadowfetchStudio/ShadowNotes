@@ -48,6 +48,7 @@ public final class AgentService: @unchecked Sendable {
         guard request.v == AgentContract.version else {
             return AgentResponse(id: request.id, error: AgentError(.invalidArgument, "Unsupported contract version \(request.v). This bridge speaks version \(AgentContract.version)."))
         }
+        let readRevision = store.agentReadRevision
         let client: AgentClient
         switch store.authenticate(token: request.token) {
         case .valid(let c): client = c
@@ -83,10 +84,12 @@ public final class AgentService: @unchecked Sendable {
         do {
             let args = request.arguments?.objectValue ?? [:]
             if let raw = request.arguments, !raw.isNull, raw.objectValue == nil { throw AgentError(.invalidArgument, "`arguments` must be an object.") }
-            let outcome = try dispatch(tool, args: args, client: client, idempotencyKey: request.idempotencyKey ?? args["idempotencyKey"]?.stringValue)
-            store.recordAgentSeen(client.id, handshake: tool == .status, query: tool == .listNotebooks || tool == .search, clientInfo: clientInfo)
-            store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
-                                               summary: outcome.summary, itemCount: outcome.items, byteCount: outcome.bytes))
+            let outcome = try dispatch(tool, args: args, client: client, token: request.token, readRevision: readRevision, idempotencyKey: request.idempotencyKey ?? args["idempotencyKey"]?.stringValue)
+            try store.withCurrentAgentAccess(token: request.token, client: client, readRevision: readRevision) {
+                store.recordAgentSeen(client.id, handshake: tool == .status, query: tool == .listNotebooks || tool == .search, clientInfo: clientInfo)
+                store.recordActivity(AgentActivity(clientID: client.id, clientName: client.name, at: store.now(), tool: toolName,
+                                                   summary: outcome.summary, itemCount: outcome.items, byteCount: outcome.bytes))
+            }
             return AgentResponse(id: request.id, result: outcome.result)
         } catch let e as AgentError {
             return fail(e)
@@ -152,6 +155,7 @@ public final class AgentService: @unchecked Sendable {
     /// Storage errors are mapped to contract codes with messages that carry no filesystem paths.
     private static func map(_ e: StorageError) -> AgentError {
         switch e.code {
+        case "unauthorized", "revoked", "expired", "paused", "forbidden", "unavailable": return AgentError(code: e.code, message: e.message)
         case "not_found": return AgentError(.notFound, "Not found, or not shared with this connection.")
         case "revision_conflict": return AgentError(.revisionConflict, e.message)
         case "too_large": return AgentError(.tooLarge, e.message)
@@ -259,12 +263,14 @@ public final class AgentService: @unchecked Sendable {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    private func proposalJSON(_ p: Proposal) -> JSONValue {
+    private func proposalJSON(_ p: Proposal, scope: AccessScope) -> JSONValue {
         var o: [String: JSONValue] = ["proposalId": .string(p.id.uuidString), "kind": .string(p.kind.rawValue), "status": .string(p.status.rawValue),
                                       "createdAt": iso(p.createdAt)]
         if let d = p.decidedAt { o["decidedAt"] = iso(d) }
-        if let detail = p.statusDetail { o["detail"] = .string(detail) }
-        if p.status == .accepted || p.status == .partiallyAccepted, let created = p.result?.createdItemID { o["createdItemId"] = .string(created.uuidString) }
+        // Local conflict details can contain a new title or other unshared content.
+        if p.status == .conflict { o["detail"] = "The suggestion needs review in ShadowNotes." }
+        if p.status == .accepted || p.status == .partiallyAccepted, let created = p.result?.createdItemID,
+           let item = store.item(created), scope.allows(item) { o["createdItemId"] = .string(created.uuidString) }
         return .object(o)
     }
 
@@ -321,7 +327,12 @@ public final class AgentService: @unchecked Sendable {
 
     // MARK: - Tools
 
-    private func dispatch(_ tool: AgentContract.Tool, args: [String: JSONValue], client: AgentClient, idempotencyKey: String?) throws -> Outcome {
+    private func dispatch(_ tool: AgentContract.Tool, args: [String: JSONValue], client: AgentClient, token: String, readRevision: UInt64, idempotencyKey: String?) throws -> Outcome {
+        func submit(_ proposal: Proposal, maxPending: Int) throws -> Proposal {
+            try store.withCurrentAgentAccess(token: token, client: client, readRevision: readRevision) {
+                try store.submitProposal(proposal, maxPending: maxPending)
+            }
+        }
         let scope = store.accessScope(for: client)
         switch tool {
         case .status:
@@ -510,10 +521,10 @@ public final class AgentService: @unchecked Sendable {
             let tags = Validation.normalizeTags((args["tags"]?.arrayValue ?? []).compactMap(\.stringValue))
             let target = try destination(args, scope: scope)
             let payload = ProposalPayload(title: title, blocks: blocks, tags: tags, rationale: try string(args, "rationale", max: 1_000))
-            let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .newNote, targetNotebookID: target,
+            let p = try submit(Proposal(clientID: client.id, clientName: client.name, kind: .newNote, targetNotebookID: target,
                                                       payload: payload, idempotencyKey: try idempotency(idempotencyKey)),
                                              maxPending: maxPendingProposals)
-            return Outcome(result: proposalJSON(p), summary: "Suggested a new note", items: 1, bytes: blocks.reduce(0) { $0 + $1.plainText.utf8.count })
+            return Outcome(result: proposalJSON(p, scope: scope), summary: "Suggested a new note", items: 1, bytes: blocks.reduce(0) { $0 + $1.plainText.utf8.count })
 
         case .proposeEdit:
             let item = try visible(try uuid(args, "noteId")!, kind: .note, scope: scope)
@@ -567,11 +578,11 @@ public final class AgentService: @unchecked Sendable {
                 }
                 ops.append(NotePatchOp(op: op, blockID: blockID, blocks: opBlocks, title: op == .setTitle ? title : nil))
             }
-            let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .editNote, targetItemID: item.id, baseRevision: expected,
+            let p = try submit(Proposal(clientID: client.id, clientName: client.name, kind: .editNote, targetItemID: item.id, baseRevision: expected,
                                                       payload: ProposalPayload(patch: ops, rationale: try string(args, "rationale", max: 1_000)),
                                                       idempotencyKey: try idempotency(idempotencyKey)),
                                              maxPending: maxPendingProposals)
-            return Outcome(result: proposalJSON(p), summary: "Suggested \(ops.count) change\(ops.count == 1 ? "" : "s") to a note", items: 1)
+            return Outcome(result: proposalJSON(p, scope: scope), summary: "Suggested \(ops.count) change\(ops.count == 1 ? "" : "s") to a note", items: 1)
 
         case .proposeBoardChanges:
             let item = try visible(try uuid(args, "boardId")!, kind: .board, scope: scope)
@@ -625,11 +636,11 @@ public final class AgentService: @unchecked Sendable {
             }
             var anchor = try uuid(args, "anchorNodeId", required: false)
             if let a = anchor, !existing.contains(a) { anchor = nil }
-            let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .boardChanges, targetItemID: item.id, baseRevision: item.revision,
+            let p = try submit(Proposal(clientID: client.id, clientName: client.name, kind: .boardChanges, targetItemID: item.id, baseRevision: item.revision,
                                                       payload: ProposalPayload(nodes: nodes, edges: edges, anchorNodeID: anchor, rationale: try string(args, "rationale", max: 1_000)),
                                                       idempotencyKey: try idempotency(idempotencyKey)),
                                              maxPending: maxPendingProposals)
-            return Outcome(result: proposalJSON(p), summary: "Suggested \(nodes.count) card\(nodes.count == 1 ? "" : "s") and \(edges.count) connection\(edges.count == 1 ? "" : "s")", items: nodes.count + edges.count)
+            return Outcome(result: proposalJSON(p, scope: scope), summary: "Suggested \(nodes.count) card\(nodes.count == 1 ? "" : "s") and \(edges.count) connection\(edges.count == 1 ? "" : "s")", items: nodes.count + edges.count)
 
         case .importAttachment:
             guard let rawName = args["filename"]?.stringValue, !rawName.isEmpty else { throw AgentError(.invalidArgument, "`filename` is required.") }
@@ -641,23 +652,26 @@ public final class AgentService: @unchecked Sendable {
             if let noteID = try uuid(args, "noteId", required: false) { targetNote = try visible(noteID, kind: .note, scope: scope).id }
             else { targetNotebook = try destination(args, scope: scope) }
             let key = try idempotency(idempotencyKey)
-            if let key, let existing = store.proposal(clientID: client.id, idempotencyKey: key) {
-                return Outcome(result: proposalJSON(existing), summary: "Repeated a file suggestion", items: 1)
+            let title = try string(args, "title", max: 2_000).map(Validation.cleanTitle)
+            let rationale = try string(args, "rationale", max: 1_000)
+            return try store.withCurrentAgentAccess(token: token, client: client, readRevision: readRevision) {
+                if let key, let existing = store.proposal(clientID: client.id, idempotencyKey: key) {
+                    return Outcome(result: proposalJSON(existing, scope: scope), summary: "Repeated a file suggestion", items: 1)
+                }
+                try checkQuota(client)
+                let name = Validation.sanitizeFilename(rawName)
+                let attachment = try store.importData(data, filename: name, maxBytes: AgentContract.Limits.maxImportBytes)
+                let payload = ProposalPayload(title: title, attachmentID: attachment.id, filename: name, rationale: rationale)
+                let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .attachment,
+                    targetNotebookID: targetNotebook, targetItemID: targetNote, payload: payload, idempotencyKey: key),
+                    maxPending: maxPendingProposals)
+                return Outcome(result: proposalJSON(p, scope: scope), summary: "Sent 1 file for approval", items: 1, bytes: data.count)
             }
-            try checkQuota(client)
-            let name = Validation.sanitizeFilename(rawName)
-            let attachment = try store.importData(data, filename: name, maxBytes: AgentContract.Limits.maxImportBytes)
-            let payload = ProposalPayload(title: try string(args, "title", max: 2_000).map(Validation.cleanTitle), attachmentID: attachment.id, filename: name,
-                                          rationale: try string(args, "rationale", max: 1_000))
-            let p = try store.submitProposal(Proposal(clientID: client.id, clientName: client.name, kind: .attachment, targetNotebookID: targetNotebook,
-                                                      targetItemID: targetNote, payload: payload, idempotencyKey: key),
-                                             maxPending: maxPendingProposals)
-            return Outcome(result: proposalJSON(p), summary: "Sent 1 file for approval", items: 1, bytes: data.count)
 
         case .getProposalStatus:
             let id = try uuid(args, "proposalId")!
             guard let p = store.proposal(id), p.clientID == client.id else { throw Self.notFound }
-            return Outcome(result: proposalJSON(p), summary: "Checked a suggestion's status", items: 1)
+            return Outcome(result: proposalJSON(p, scope: scope), summary: "Checked a suggestion's status", items: 1)
         }
     }
 }

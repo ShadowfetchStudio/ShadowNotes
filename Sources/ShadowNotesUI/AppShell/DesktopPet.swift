@@ -368,10 +368,6 @@ public enum PetSpriteRenderer {
 
 public extension Notification.Name {
     static let desktopPetConfigDidChange = Notification.Name("ShadowNotesDesktopPetConfigDidChange")
-    static let desktopPetOpenMainWindow = Notification.Name("ShadowNotesDesktopPetOpenMainWindow")
-    static let desktopPetNewNote = Notification.Name("ShadowNotesDesktopPetNewNote")
-    static let desktopPetQuickCapture = Notification.Name("ShadowNotesDesktopPetQuickCapture")
-    static let desktopPetOpenSettings = Notification.Name("ShadowNotesDesktopPetOpenSettings")
 }
 
 // MARK: - Floating Sprite Window Controller
@@ -451,6 +447,9 @@ public final class DesktopPetController: ObservableObject {
         p.level = .floating
         p.hidesOnDeactivate = false
         p.isMovable = false
+        p.isReleasedWhenClosed = false
+        p.isRestorable = false
+        p.identifier = NSUserInterfaceItemIdentifier("desktop-pet")
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         p.contentView = NSHostingView(rootView: DesktopPetView(controller: self))
         p.orderFrontRegardless()
@@ -463,22 +462,32 @@ public final class DesktopPetController: ObservableObject {
             ) { [weak self] _ in
                 Task { @MainActor in self?.clampToScreen() }
             })
-            observers.append(NotificationCenter.default.addObserver(
-                forName: .desktopPetConfigDidChange, object: nil, queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor in self?.reloadFromPreferences() }
-            })
         }
+        refreshMotion()
+    }
 
+    func refreshMotion() {
+        guard isRunning else { return }
         timer?.invalidate()
+        timer = nil
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            stepMovement(dt: 0, bounds: activeScreenFrame(), reduceMotion: true)
+            clampToScreen()
+            return
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick(dt: 1.0 / 30.0) }
         }
+        timer?.tolerance = 0.006
     }
 
     public func stop() {
         timer?.invalidate()
         timer = nil
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        isDragging = false
+        isHovered = false
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
@@ -492,13 +501,7 @@ public final class DesktopPetController: ObservableObject {
         if let onActivateApp {
             onActivateApp()
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            let visibleMain = NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.hasPrefix("main") == true }
-            if let visibleMain {
-                visibleMain.makeKeyAndOrderFront(nil)
-            } else {
-                NotificationCenter.default.post(name: .desktopPetOpenMainWindow, object: nil)
-            }
+            AppDelegate.activeServices?.presentMain()
         }
     }
 
@@ -525,19 +528,13 @@ public final class DesktopPetController: ObservableObject {
         let minX = bounds.minX
         let maxX = max(minX, bounds.maxX - width)
 
-        if reduceMotion {
-            if state == .walk { state = .idle }
+        if reduceMotion || (isHovered && !isDragging) {
+            if reduceMotion {
+                if state != .idle { state = .idle }
+                if frameIndex != 0 { frameIndex = 0 }
+            }
             xPosition = min(max(minX, xPosition), maxX)
             yPosition = bounds.minY + 2
-            animAccumulator += dt
-            if animAccumulator >= 0.45 {
-                animAccumulator = 0
-                frameIndex = (frameIndex + 1) % 4
-                if state == .hop {
-                    stateTicksRemaining -= 1
-                    if stateTicksRemaining <= 0 { state = .idle }
-                }
-            }
             return
         }
 
@@ -582,7 +579,8 @@ public final class DesktopPetController: ObservableObject {
         guard isRunning else { return }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         stepMovement(dt: dt, bounds: activeScreenFrame(), reduceMotion: reduceMotion)
-        panel?.setFrameOrigin(NSPoint(x: xPosition, y: yPosition))
+        let position = NSPoint(x: xPosition.rounded(), y: yPosition.rounded())
+        if panel?.frame.origin != position { panel?.setFrameOrigin(position) }
     }
 
     private func panelSize() -> CGSize {
@@ -641,6 +639,7 @@ public struct PetSpriteView: View {
 
 private struct DesktopPetView: View {
     @ObservedObject var controller: DesktopPetController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragStartX: CGFloat?
 
     var body: some View {
@@ -648,6 +647,7 @@ private struct DesktopPetView: View {
             if controller.isHovered {
                 Text(controller.config.name)
                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .lineLimit(1).truncationMode(.tail)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
@@ -660,8 +660,8 @@ private struct DesktopPetView: View {
             PetSpriteView(
                 species: controller.config.species,
                 palette: controller.config.palette,
-                state: controller.state,
-                frame: controller.frameIndex,
+                state: reduceMotion ? .idle : controller.state,
+                frame: reduceMotion ? 0 : controller.frameIndex,
                 facingRight: controller.facingRight,
                 size: controller.config.size.points
             )
@@ -684,27 +684,23 @@ private struct DesktopPetView: View {
                     }
             )
             .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.14)) {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
                     controller.setHovered(hovering)
                 }
             }
             .contextMenu {
                 Button("Open ShadowNotes") { controller.handleClick() }
                 Button("New Note") {
-                    controller.handleClick()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        NotificationCenter.default.post(name: .desktopPetNewNote, object: nil)
-                    }
+                    AppDelegate.activeServices?.presentMain(.newNote)
                 }
                 Button("Quick Capture") {
-                    NSApp.activate(ignoringOtherApps: true)
-                    NotificationCenter.default.post(name: .desktopPetQuickCapture, object: nil)
+                    QuickCaptureController.shared.show()
                 }
                 Divider()
                 Button("Customize Pet…") {
                     SettingsView.select(.pet)
-                    NSApp.activate(ignoringOtherApps: true)
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                    NSApp.activate()
+                    AppDelegate.activeServices?.openSettingsWindow?()
                 }
                 Button("Hide Pet") {
                     Preferences.petEnabled = false
@@ -714,6 +710,7 @@ private struct DesktopPetView: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(controller.config.name), open ShadowNotes")
             .accessibilityAddTraits(.isButton)
+            .accessibilityAction { controller.handleClick() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }

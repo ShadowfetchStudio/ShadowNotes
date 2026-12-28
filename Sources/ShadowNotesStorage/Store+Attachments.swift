@@ -144,6 +144,9 @@ extension Store {
         // Interrupted imports leave only staging files behind; committed objects are never touched here.
         let fm = FileManager.default
         for url in (try? fm.contentsOfDirectory(at: paths.staging, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: url) }
+        // Only the first opener holds the exclusive staging lock. No live board
+        // can still undo these changes after a crash or an interrupted shutdown.
+        try? db.run("DELETE FROM meta WHERE key GLOB 'boardUndoMedia:v1:*'")
     }
 
     /// Imports a file. In copy mode the bytes are streamed into a staging file while hashing, then committed atomically.
@@ -182,13 +185,18 @@ extension Store {
         let name = Validation.sanitizeFilename(filename ?? source.lastPathComponent)
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
-        let header = (try? handle.read(upToCount: 4096)) ?? Data()
+        let header = try handle.read(upToCount: 4096) ?? Data()
         let sniffed = ContentSniffer.sniff(header: header, filename: name)
+        let cancelled = StorageError("cancelled", "Import cancelled.")
+        guard !isCancelled() else { throw cancelled }
 
         if mode == .link {
             let bookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
             let a = Attachment(filename: name, contentType: sniffed.type.identifier, category: sniffed.category, byteSize: size, storage: .linked, createdAt: now())
-            try sync { try insertAttachment(a, bookmark: bookmark, originalPath: resolved.path) }
+            try sync {
+                guard !isCancelled() else { throw cancelled }
+                try insertAttachment(a, bookmark: bookmark, originalPath: resolved.path)
+            }
             progress?(1)
             notify([.attachments])
             return a
@@ -200,8 +208,8 @@ extension Store {
             throw StorageError.diskFull
         }
         let staged = paths.staging.appendingPathComponent(UUID().uuidString + ".part")
-        fm.createFile(atPath: staged.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        guard let out = try? FileHandle(forWritingTo: staged) else { throw StorageError("write_failed", "ShadowNotes could not write to its storage folder.") }
+        let out = try openStagingFile(staged)
+        defer { try? fm.removeItem(at: staged) }
         var hasher = SHA256()
         var copied: Int64 = 0
         do {
@@ -216,41 +224,39 @@ extension Store {
                 }
                 hasher.update(data: chunk)
                 try out.write(contentsOf: chunk)
-                if size > 0 { progress?(min(1, Double(copied) / Double(size))) }
+                if size > 0 { progress?(min(0.99, Double(copied) / Double(size))) }
+            }
+            var end = stat()
+            guard copied == size, fstat(fd, &end) == 0, end.st_size == st.st_size,
+                  end.st_mtimespec.tv_sec == st.st_mtimespec.tv_sec, end.st_mtimespec.tv_nsec == st.st_mtimespec.tv_nsec else {
+                throw StorageError("source_changed", "“\(name)” changed while it was being copied. Wait for it to finish saving, then try again.")
             }
             try out.synchronize()
             try out.close()
         } catch {
             try? out.close()
-            try? fm.removeItem(at: staged)
             if let e = error as? StorageError { throw e }
             let ns = error as NSError
             if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC) || ns.code == NSFileWriteOutOfSpaceError { throw StorageError.diskFull }
             throw StorageError("copy_failed", "“\(name)” could not be copied (\(ns.localizedDescription)). The original is untouched.")
         }
-        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let sha = ArchiveTool.hex(hasher.finalize())
         let a = Attachment(sha256: sha, filename: name, contentType: sniffed.type.identifier, category: sniffed.category, byteSize: copied, storage: .copied, createdAt: now())
-        try sync {
-            let dest = objectURL(sha: sha)
-            var createdObject = false
-            if fm.fileExists(atPath: dest.path) {
-                try? fm.removeItem(at: staged)   // Identical content is stored once.
-            } else {
-                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.moveItem(at: staged, to: dest)
-                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)   // Never executable.
-                createdObject = true
-            }
-            do {
-                try insertAttachment(a, bookmark: nil, originalPath: nil)
-            } catch {
-                if createdObject { try? fm.removeItem(at: dest) }
-                throw error
-            }
-        }
+        try commitCopy(a, sha: sha, isCancelled: isCancelled) { staged }
         progress?(1)
         notify([.attachments])
         return a
+    }
+
+    /// Claim the file before registering cleanup. Never remove an existing file
+    /// on a failed open, and never leave a partial write behind on a failed paste.
+    private func openStagingFile(_ url: URL) throws -> FileHandle {
+        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            if errno == ENOSPC { throw StorageError.diskFull }
+            throw StorageError("write_failed", "ShadowNotes could not write to its storage folder.")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     /// Imports in-memory data (pasted images, agent uploads). Bounded by `maxBytes`.
@@ -258,33 +264,93 @@ extension Store {
         guard data.count <= maxBytes else { throw StorageError("too_large", "That file is larger than the \(maxBytes / (1024 * 1024)) MB limit for this kind of import.") }
         let name = Validation.sanitizeFilename(filename)
         let sniffed = ContentSniffer.sniff(header: data.prefix(4096), filename: name)
-        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let sha = ArchiveTool.hex(SHA256.hash(data: data))
         let a = Attachment(sha256: sha, filename: name, contentType: sniffed.type.identifier, category: sniffed.category, byteSize: Int64(data.count), storage: .copied, createdAt: now())
-        try sync {
-            let dest = objectURL(sha: sha)
-            var createdObject = false
-            if !FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                do { try data.write(to: dest, options: .atomic) } catch {
-                    let ns = error as NSError
-                    if (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)) || ns.code == NSFileWriteOutOfSpaceError { throw StorageError.diskFull }
-                    throw error
-                }
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dest.path)
-                createdObject = true
+        var temporary: URL?
+        defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
+        do {
+            try commitCopy(a, sha: sha) {
+                let url = paths.staging.appendingPathComponent(UUID().uuidString + ".part")
+                let file = try openStagingFile(url)
+                temporary = url
+                try file.write(contentsOf: data)
+                try file.close()
+                return url
             }
-            do {
-                try insertAttachment(a, bookmark: nil, originalPath: nil)
-            } catch {
-                if createdObject { try? FileManager.default.removeItem(at: dest) }
-                throw error
-            }
+        } catch {
+            let ns = error as NSError
+            if (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOSPC)) || ns.code == NSFileWriteOutOfSpaceError { throw StorageError.diskFull }
+            throw error
         }
         notify([.attachments])
         return a
     }
 
+    /// Verify any incumbent object before claiming a successful import. Hash
+    /// large duplicates outside the writer lock. A concurrent writer either
+    /// installs the same immutable object or triggers a fresh verification.
+    private func commitCopy(_ attachment: Attachment, sha: String, isCancelled: () -> Bool = { false },
+                            prepareCopy: () throws -> URL) throws {
+        var staged: URL?
+        let fm = FileManager.default
+        let dest = objectURL(sha: sha)
+        let cancelled = StorageError("cancelled", "Import cancelled.")
+        for _ in 0..<3 {
+            guard !isCancelled() else { throw cancelled }
+            var verified: stat?
+            var info = stat()
+            if lstat(dest.path, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFREG, info.st_size == attachment.byteSize,
+                      try ArchiveTool.sha256(of: dest, isCancelled: isCancelled) == sha else {
+                    throw StorageError("object_damaged", "A previously stored copy of “\(attachment.filename)” is damaged. Keep the original and restore a verified backup.")
+                }
+                verified = info
+            } else if staged == nil {
+                // Prepare bytes only if needed, and always outside the writer lock.
+                staged = try prepareCopy()
+            }
+            var installedHere = false
+            let committed: Bool
+            do {
+                committed = try sync {
+                    try db.transaction { () -> Bool in
+                        guard !isCancelled() else { throw cancelled }
+                        var current = stat()
+                        let installed = lstat(dest.path, &current) == 0
+                        if installed {
+                            guard let verified, current.st_ino == verified.st_ino, current.st_size == verified.st_size,
+                                  current.st_mtimespec.tv_sec == verified.st_mtimespec.tv_sec,
+                                  current.st_mtimespec.tv_nsec == verified.st_mtimespec.tv_nsec else { return false }
+                        } else {
+                            // A verified duplicate may have been removed since the first check.
+                            guard let staged else { return false }
+                            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+                            try fm.moveItem(at: staged, to: dest)
+                            installedHere = true
+                        }
+                        try insertAttachment(attachment, bookmark: nil, originalPath: nil)
+                        return true
+                    }
+                }
+            } catch {
+                // A deferred constraint or a full disk can fail COMMIT after
+                // INSERT succeeded. Reacquire the writer lock before cleanup.
+                // A concurrent importer may already own the same bytes.
+                if installedHere { _ = try? sync { try removeUnclaimedObject(sha) } }
+                throw error
+            }
+            if committed { return }
+        }
+        throw StorageError("object_changed", "The stored file changed during import. Try again.")
+    }
+
     func insertAttachment(_ a: Attachment, bookmark: Data?, originalPath: String?) throws {
+        var a = a
+        if a.category == .image && !imageTextEnabled {
+            a.extractedText = nil
+            a.textStatus = .none
+        }
         try db.run("""
             INSERT INTO attachments(id, sha256, filename, content_type, category, byte_size, storage, bookmark, original_path, pixel_width, pixel_height, duration, created_at, extracted_text, text_status)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -297,7 +363,7 @@ extension Store {
         let fm = FileManager.default
         switch a.storage {
         case .copied:
-            guard let sha = a.sha256 else { return ResolvedAttachment(url: nil, isMissing: true, originalPath: nil) }
+            guard let sha = a.sha256, ArchiveTool.isDigest(sha) else { return ResolvedAttachment(url: nil, isMissing: true, originalPath: nil) }
             let url = objectURL(sha: sha)
             return ResolvedAttachment(url: fm.fileExists(atPath: url.path) ? url : nil, isMissing: !fm.fileExists(atPath: url.path), originalPath: nil)
         case .linked:
@@ -339,33 +405,65 @@ extension Store {
         let bookmark = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         try sync {
             guard let existing = attachment(id), existing.storage == .linked else { throw StorageError("invalid_state", "Only linked files can be relinked.") }
-            let sniffed = ContentSniffer.sniff(header: header, filename: existing.filename)
-            try db.run("""
-                UPDATE attachments SET bookmark = ?, original_path = ?, byte_size = ?, content_type = ?, category = ?,
-                    pixel_width = NULL, pixel_height = NULL, duration = NULL, extracted_text = NULL, text_status = 'none'
-                WHERE id = ?
-                """, [bookmark, resolved.path, size, sniffed.type.identifier, sniffed.category.rawValue, id])
+            let sniffed = ContentSniffer.sniff(header: header, filename: resolved.lastPathComponent)
+            guard sniffed.category.blockKind == existing.category.blockKind else {
+                throw StorageError("wrong_media_kind", "Choose the same kind of file to relink. To use a different kind, insert it separately.")
+            }
+            try db.transaction {
+                try db.run("""
+                    UPDATE attachments SET bookmark = ?, original_path = ?, byte_size = ?, content_type = ?, category = ?,
+                        pixel_width = NULL, pixel_height = NULL, duration = NULL, extracted_text = NULL, text_status = 'none'
+                    WHERE id = ? AND storage = 'linked'
+                    """, [bookmark, resolved.path, size, sniffed.type.identifier, sniffed.category.rawValue, id])
+                guard db.changes == 1 else { throw StorageError.notFound("That linked file") }
+                try refreshAttachmentIndex(id)
+            }
         }
         notify([.attachments, .content], items: itemIDs(referencing: id))
     }
 
     /// Turns a linked attachment into a copied one so the notebook becomes self-contained.
-    public func convertLinkedToCopied(_ id: UUID) throws {
+    public func convertLinkedToCopied(_ id: UUID, progress: ((Double) -> Void)? = nil,
+                                      isCancelled: () -> Bool = { false }) throws {
         guard let a = attachment(id), a.storage == .linked, let url = resolve(a).url else { throw StorageError("file_missing", "The original file is not available to copy.") }
-        let copy = try importFile(at: url, mode: .copy, filename: a.filename)
+        let changed = StorageError("link_changed", "The linked file changed during copying. The current link has been kept.")
+        var initial = stat()
+        guard lstat(url.path, &initial) == 0, initial.st_mode & S_IFMT == S_IFREG else { throw changed }
+        let copy = try importFile(at: url, mode: .copy, filename: a.filename, progress: progress, isCancelled: isCancelled)
         do {
             try sync {
                 try db.transaction {
+                    guard !isCancelled() else { throw StorageError("cancelled", "Copy cancelled.") }
+                    var current = stat()
+                    guard let active = attachment(id), active.storage == .linked,
+                          active.category.blockKind == copy.category.blockKind,
+                          let live = resolve(active).url, live.standardizedFileURL == url.standardizedFileURL,
+                          lstat(live.path, &current) == 0, current.st_dev == initial.st_dev, current.st_ino == initial.st_ino,
+                          current.st_ctimespec.tv_sec == initial.st_ctimespec.tv_sec,
+                          current.st_ctimespec.tv_nsec == initial.st_ctimespec.tv_nsec else { throw changed }
+                    // The temporary copy is not referenced by the note yet.
+                    // A maintenance pass on another connection may have retired
+                    // it between the import and this transaction.
+                    var object = stat()
+                    guard let digest = copy.sha256, ArchiveTool.isDigest(digest),
+                          try db.scalarInt("SELECT EXISTS(SELECT 1 FROM attachments WHERE id = ? AND storage = 'copied' AND sha256 = ?)",
+                                           [copy.id, digest]) == 1,
+                          lstat(objectURL(sha: digest).path, &object) == 0,
+                          object.st_mode & S_IFMT == S_IFREG, object.st_size == copy.byteSize else {
+                        throw StorageError("object_changed", "The copy is no longer available. The original link was kept. Try again.")
+                    }
                     try db.run("""
                         UPDATE attachments SET sha256 = ?, storage = 'copied', byte_size = ?, content_type = ?, category = ?,
                             bookmark = NULL, original_path = NULL, extracted_text = NULL, text_status = 'none'
-                        WHERE id = ?
+                        WHERE id = ? AND storage = 'linked'
                         """, [copy.sha256, copy.byteSize, copy.contentType, copy.category.rawValue, id])
+                    guard db.changes == 1 else { throw StorageError.notFound("That linked file") }
                     try db.run("DELETE FROM attachments WHERE id = ?", [copy.id])
+                    try refreshAttachmentIndex(id)
                 }
             }
         } catch {
-            sync { try? db.run("DELETE FROM attachments WHERE id = ?", [copy.id]) }
+            try abandonImports([copy])
             throw error
         }
         notify([.attachments, .content], items: itemIDs(referencing: id))
@@ -375,15 +473,58 @@ extension Store {
         sync { try? db.run("UPDATE attachments SET pixel_width = ?, pixel_height = ?, duration = ? WHERE id = ?", [pixelWidth, pixelHeight, duration, id]) }
     }
 
-    /// Stores OCR / PDF / transcript text and refreshes the search rows of every item that uses the attachment.
-    public func setExtractedText(_ text: String?, status: TextExtractionStatus, for id: UUID) {
-        sync {
-            try? db.transaction {
-                try db.run("UPDATE attachments SET extracted_text = ?, text_status = ? WHERE id = ?", [text.map { String($0.prefix(2_000_000)) }, status.rawValue, id])
-                for item in itemIDs(referencing: id) { try reindex(item) }
+    private func refreshAttachmentIndex(_ id: UUID) throws {
+        let items = try db.query("SELECT DISTINCT item_id FROM attachment_refs WHERE attachment_id = ?", [id]) { $0.uuid("item_id") }
+        for item in items { try reindex(item) }
+    }
+
+    public var imageTextEnabled: Bool { meta("imageTextDisabled") != "1" }
+
+    /// Remove derived image text from the live library on opt-out. PDFs and
+    /// plain-text files are independent. A failed purge leaves the setting unchanged.
+    public func setImageTextEnabled(_ enabled: Bool) throws {
+        try sync {
+            guard imageTextEnabled != enabled else { return }
+            try db.transaction {
+                if enabled {
+                    try db.run("DELETE FROM meta WHERE key = 'imageTextDisabled'")
+                    try db.run("UPDATE attachments SET text_status='none' WHERE category='image'")
+                } else {
+                    let affected = try db.query("""
+                        SELECT DISTINCT item_id FROM attachment_refs WHERE attachment_id IN
+                        (SELECT id FROM attachments WHERE category='image' AND extracted_text IS NOT NULL)
+                        """) { $0.uuid("item_id") }
+                    try db.run("INSERT OR REPLACE INTO meta(key,value) VALUES('imageTextDisabled','1')")
+                    try db.run("UPDATE attachments SET extracted_text=NULL, text_status='none' WHERE category='image'")
+                    for item in affected { try reindex(item) }
+                }
             }
+            notify([.attachments, .items, .content])
         }
-        notify([.attachments])
+    }
+
+    /// Check identity again when work completes. A relink during extraction
+    /// must never put the old file's text in the replacement's search results.
+    @discardableResult
+    public func setExtractedText(_ text: String?, status: TextExtractionStatus, for id: UUID, source: URL? = nil) -> Bool {
+        let success = sync {
+            guard db.isOpen else { return false }
+            return (try? db.transaction {
+                guard let file = attachment(id) else { return }
+                guard file.category != .image || imageTextEnabled else { return }
+                if let source {
+                    guard resolve(file).url?.standardizedFileURL == source.standardizedFileURL,
+                          try db.scalarInt("""
+                             SELECT EXISTS(SELECT 1 FROM attachment_refs r JOIN items i ON i.id=r.item_id
+                             WHERE r.attachment_id=? AND i.trashed_at IS NULL)
+                             """, [id]) != 0 else { return }
+                }
+                try db.run("UPDATE attachments SET extracted_text = ?, text_status = ? WHERE id = ?", [text.map { String($0.prefix(2_000_000)) }, status.rawValue, id])
+                try refreshAttachmentIndex(id)
+            }) != nil
+        }
+        if success { notify([.attachments], items: itemIDs(referencing: id)) }
+        return success
     }
 
     /// Files whose text has not been read yet. Text files and PDFs come before images: they take milliseconds, while the
@@ -392,7 +533,9 @@ extension Store {
         sync {
             (try? db.query("""
                 SELECT * FROM attachments WHERE text_status = 'none' AND category IN ('image', 'pdf', 'text')
-                AND id IN (SELECT attachment_id FROM attachment_refs) ORDER BY category = 'image', created_at LIMIT \(limit)
+                AND (category != 'image' OR NOT EXISTS(SELECT 1 FROM meta WHERE key='imageTextDisabled'))
+                AND id IN (SELECT r.attachment_id FROM attachment_refs r JOIN items i ON i.id=r.item_id WHERE i.trashed_at IS NULL)
+                ORDER BY category = 'image', created_at LIMIT \(limit)
                 """) { Self.attachment($0) }) ?? []
         }
     }
@@ -401,7 +544,8 @@ extension Store {
         sync {
             (try? db.scalarInt("""
                 SELECT COUNT(*) FROM attachments WHERE text_status = 'none' AND category IN ('image', 'pdf', 'text')
-                AND id IN (SELECT attachment_id FROM attachment_refs)
+                AND (category != 'image' OR NOT EXISTS(SELECT 1 FROM meta WHERE key='imageTextDisabled'))
+                AND id IN (SELECT r.attachment_id FROM attachment_refs r JOIN items i ON i.id=r.item_id WHERE i.trashed_at IS NULL)
                 """)) ?? 0
         }
     }
@@ -410,33 +554,169 @@ extension Store {
         sync { try? db.run("UPDATE attachments SET text_status = 'none' WHERE text_status IN ('failed', 'unsupported', 'pending')") }
     }
 
-    /// Removes attachments nothing refers to any more. Items in the Trash, pending/conflicted proposals, active drafts,
-    /// and saved revisions still count as references, and nothing younger than `retention` is touched.
+    /// Ref rebuilds and their deletion clocks share the caller's transaction.
+    /// A shared attachment stays protected by its other refs. The final removal
+    /// resets the clock even if an earlier removal was months ago.
+    func removeAttachmentReferences(itemID: UUID, ownerID: UUID? = nil, keeping: Set<UUID> = []) throws {
+        let ids: [UUID]
+        if let ownerID {
+            ids = try db.query("DELETE FROM attachment_refs WHERE item_id = ? AND owner_id = ? RETURNING attachment_id",
+                               [itemID, ownerID]) { $0.uuid("attachment_id") }
+        } else {
+            ids = try db.query("DELETE FROM attachment_refs WHERE item_id = ? RETURNING attachment_id",
+                               [itemID]) { $0.uuid("attachment_id") }
+        }
+        guard !ids.isEmpty else { return }
+        let removedAt = String(now().timeIntervalSince1970)
+        for id in Set(ids).subtracting(keeping) {
+            try db.run("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", [Self.detachPrefix + id.uuidString, removedAt])
+        }
+    }
+
+    /// Trash, proposals, drafts, board undo and revisions all count as references.
+    /// Allow a full retention window after the last note or board releases a file.
     @discardableResult
     public func collectGarbage(retention: TimeInterval = 7 * 24 * 3600) -> Int64 {
-        sync {
-            let cutoff = now().addingTimeInterval(-retention)
-            let candidates = (try? db.query("""
-                SELECT * FROM attachments WHERE created_at < ? AND id NOT IN (SELECT attachment_id FROM attachment_refs)
-                """, [cutoff]) { Self.attachment($0) }) ?? []
-            guard !candidates.isEmpty else { return 0 }
-            var freed: Int64 = 0
-            for a in candidates {
-                let key = a.id.uuidString
-                // Probe SQLite directly per candidate so huge revision histories are never loaded into Swift RAM at once.
-                guard let retained = try? db.scalarInt("""
-                    SELECT EXISTS(SELECT 1 FROM proposals WHERE status IN ('pending', 'conflict') AND instr(payload, ?) > 0)
-                        OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'draft:*' AND instr(value, ?) > 0)
-                        OR EXISTS(SELECT 1 FROM revisions WHERE instr(snapshot, ?) > 0)
-                    """, [key, key, key]) else { return freed }
-                if retained != 0 { continue }
-                try? db.run("DELETE FROM attachments WHERE id = ?", [a.id])
-                if let sha = a.sha256, ((try? db.scalarInt("SELECT COUNT(*) FROM attachments WHERE sha256 = ?", [sha])) ?? 1) == 0 {
-                    try? FileManager.default.removeItem(at: objectURL(sha: sha))
-                    freed += a.byteSize
+        collectGarbageReportingFailures(retention: retention).freedBytes
+    }
+
+    public func collectGarbageReportingFailures(retention: TimeInterval = 7 * 24 * 3600) -> (freedBytes: Int64, failed: Bool) {
+        collectGarbage(retention: retention, removing: Self.unlinkUnusedObject)
+    }
+
+    private static let cleanupPrefix = "unusedObject:v1:"
+    private static let detachPrefix = "attachmentDetached:v1:"
+    private static let cleanupFailure = StorageError("object_cleanup", "An unused file couldn’t be verified or removed.")
+    private typealias CleanupRecord = (key: String, value: String)
+
+    private static func unlinkUnusedObject(_ file: URL) throws {
+        guard unlink(file.path) == 0 else { throw cleanupFailure }
+    }
+
+    func collectGarbage(retention: TimeInterval, removing remove: (URL) throws -> Void) -> (freedBytes: Int64, failed: Bool) {
+        let cutoff = now().addingTimeInterval(-retention)
+        // One indexed prefix lookup alongside the normal candidate query. Never scan Objects.
+        guard let candidates = try? sync({ () throws -> [CleanupRecord] in
+            guard db.isOpen, !db.isInTransaction else { throw Self.cleanupFailure }
+            return try db.query("""
+                SELECT key, value FROM meta WHERE key GLOB '\(Self.cleanupPrefix)*'
+                UNION ALL
+                SELECT id, '' FROM attachments WHERE created_at < ? AND id NOT IN (SELECT attachment_id FROM attachment_refs)
+                """, [cutoff]) { ($0.string("key"), $0.string("value")) }
+        }) else { return (0, true) }
+        var freed: Int64 = 0
+        var failed = false
+        for candidate in candidates {
+            do {
+                let pending: CleanupRecord?
+                if let id = UUID(uuidString: candidate.key) {
+                    pending = try stageUnusedObject(id, detachedBefore: retention > 0 ? cutoff : nil)
                 }
+                else { pending = candidate }
+                if let pending { freed += try finishUnusedObject(pending, removing: remove) }
+            } catch { failed = true }
+        }
+        return (freed, failed)
+    }
+
+    /// Only release records returned to this import. A matching digest can
+    /// belong to other imports, another window, Trash or historical revisions.
+    public func abandonImports(_ batch: [Attachment]) throws {
+        guard !batch.isEmpty else { return }
+        for attachment in batch {
+            guard let pending = try stageUnusedObject(attachment.id) else { continue }
+            _ = try finishUnusedObject(pending, removing: Self.unlinkUnusedObject)
+        }
+        notify([.attachments])
+    }
+
+    private func stageUnusedObject(_ id: UUID, detachedBefore cutoff: Date? = nil) throws -> CleanupRecord? {
+        let key = id.uuidString
+        // Recheck under the cross-connection writer lock. A reference can
+        // have been added since collecting the initial list of candidates.
+        return try sync {
+            guard db.isOpen, !db.isInTransaction else { throw Self.cleanupFailure }
+            return try db.transaction {
+                guard let current = try db.first("SELECT * FROM attachments WHERE id = ?", [id], Self.attachment) else { return nil }
+                let detached = Self.detachPrefix + key
+                if let cutoff {
+                    guard current.createdAt < cutoff else { return nil }
+                    if let stamp = try db.first("SELECT value FROM meta WHERE key = ?", [detached], { $0.string("value") }) {
+                        guard let time = Double(stamp), time.isFinite else { throw Self.cleanupFailure }
+                        guard time < cutoff.timeIntervalSince1970 else { return nil }
+                    }
+                }
+                let retained = try db.scalarInt("""
+                    SELECT EXISTS(SELECT 1 FROM attachment_refs WHERE attachment_id = ?)
+                        OR EXISTS(SELECT 1 FROM proposals WHERE status IN ('pending', 'conflict') AND instr(payload, ?) > 0)
+                        OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'draft:*' AND instr(value, ?) > 0)
+                        OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'boardUndoMedia:v1:*' AND instr(value, ?) > 0)
+                        OR EXISTS(SELECT 1 FROM revisions WHERE instr(snapshot, ?) > 0)
+                    """, [id, key, key, key, key])
+                if retained != 0 { return nil }
+                try db.run("DELETE FROM meta WHERE key = ?", [detached])
+                try db.run("DELETE FROM attachments WHERE id = ?", [id])
+                guard current.storage == .copied else { return nil }
+                guard let digest = current.sha256, ArchiveTool.isDigest(digest) else { throw Self.cleanupFailure }
+                guard try db.scalarInt("SELECT EXISTS(SELECT 1 FROM attachments WHERE sha256 = ?)", [digest]) == 0,
+                      let identity = try cleanupIdentity(objectURL(sha: digest)) else { return nil }
+                guard identity.size == current.byteSize else { throw Self.cleanupFailure }
+                // Rollback restores both the attachment and the previous cleanup record.
+                let pending = (key: Self.cleanupPrefix + digest, value: try JSON.string(identity))
+                try db.run("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", [pending.key, pending.value])
+                guard db.changes == 1 else { throw Self.cleanupFailure }
+                return pending
             }
-            return freed
+        }
+    }
+
+    private func cleanupIdentity(_ file: URL) throws -> ArchiveInstallJournal.Identity? {
+        var info = stat()
+        for dir in [paths.objects, file.deletingLastPathComponent()] {
+            guard lstat(dir.path, &info) == 0 else {
+                if errno == ENOENT { return nil }
+                throw Self.cleanupFailure
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw Self.cleanupFailure }
+        }
+        guard lstat(file.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw Self.cleanupFailure
+        }
+        guard let identity = ArchiveInstallJournal.Identity(file) else { throw Self.cleanupFailure }
+        return identity
+    }
+
+    private func finishUnusedObject(_ record: CleanupRecord, removing remove: (URL) throws -> Void) throws -> Int64 {
+        let digest = String(record.key.dropFirst(Self.cleanupPrefix.count))
+        guard record.key.hasPrefix(Self.cleanupPrefix), ArchiveTool.isDigest(digest) else { throw Self.cleanupFailure }
+        let identity = try JSON.decode(ArchiveInstallJournal.Identity.self, record.value)
+        let file = objectURL(sha: digest)
+        // Hash outside both locks. The final writer transaction checks for adoption,
+        // replacement and another collector already claiming this exact record.
+        let verified = try cleanupIdentity(file) == identity && ArchiveTool.sha256(of: file) == digest
+        return try sync {
+            guard db.isOpen, !db.isInTransaction else { throw Self.cleanupFailure }
+            return try db.transaction {
+                try db.run("DELETE FROM meta WHERE key = ? AND value = ?", [record.key, record.value])
+                guard db.changes == 1,
+                      try db.scalarInt("SELECT EXISTS(SELECT 1 FROM attachments WHERE sha256 = ?)", [digest]) == 0,
+                      let current = try cleanupIdentity(file) else { return 0 }
+                guard verified, current == identity else { throw Self.cleanupFailure }
+                try remove(file)
+                return identity.size
+            }
+        }
+    }
+
+    private func removeUnclaimedObject(_ digest: String) throws -> Bool {
+        try db.transaction {
+            guard try db.scalarInt("SELECT COUNT(*) FROM attachments WHERE sha256 = ?", [digest]) == 0 else { return false }
+            let file = objectURL(sha: digest)
+            var info = stat()
+            guard lstat(file.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return false }
+            try FileManager.default.removeItem(at: file)
+            return true
         }
     }
 
@@ -458,9 +738,32 @@ extension Store {
 
     /// Deletes rebuildable caches (thumbnails and materialized preview copies). Authoritative data is never stored there.
     public func purgeCaches() {
-        let fm = FileManager.default
+        try? purgeCachesReportingFailures()
+    }
+
+    /// Finish independent removals before reporting a partial cleanup to the user.
+    public func purgeCachesReportingFailures() throws {
+        try purgeCaches(removing: FileManager.default.removeItem(at:))
+    }
+
+    func purgeCaches(removing remove: (URL) throws -> Void) throws {
+        var failed = false
         for dir in [paths.thumbnails, paths.caches.appendingPathComponent("Open", isDirectory: true)] {
-            for url in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: url) }
+            var info = stat()
+            guard lstat(dir.path, &info) == 0 else {
+                // The preview directory is created only when first needed.
+                if errno != ENOENT { failed = true }
+                continue
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR else { failed = true; continue }
+            do {
+                for url in try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    do { try remove(url) } catch { failed = true }
+                }
+            } catch { failed = true }
+        }
+        if failed {
+            throw StorageError("cache_cleanup", "Some caches couldn’t be cleared. Check folder permissions and try again.")
         }
     }
 }

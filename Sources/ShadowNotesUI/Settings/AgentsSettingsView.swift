@@ -4,45 +4,140 @@ import ShadowNotesCore
 import ShadowNotesStorage
 import ShadowNotesAgentService
 
+/// Both the menu and the card route by preset, even before detection completes.
+enum AgentSetupRoute: Hashable, Identifiable {
+    case manualMuse
+    case connection(AgentPreset)
+
+    init(_ preset: AgentPreset) {
+        self = preset == .muse ? .manualMuse : .connection(preset)
+    }
+
+    var id: Self { self }
+    static let museInstructions = """
+    1. Open an editable note. Choose Item → Send to an Agent…
+
+    2. Leave “Any assistant” selected. Choose an action, review the text and click Copy Packet.
+
+    3. Paste the packet into Muse. To keep the reply, copy it back into a note.
+    """
+}
+
+private struct MuseCopyGuide: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Copy a note to Muse").font(.title2.bold())
+            Text("You can leave agent connections off. Manual copy needs no token or notebook access.")
+            Text(AgentSetupRoute.museInstructions).textSelection(.enabled)
+            Text("Muse may send pasted text online. Revoking a connection cannot recall a copy.").settingsCaption()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22).frame(width: 440)
+    }
+}
+
+private struct ClearAgentActivityButton: View {
+    @EnvironmentObject private var services: AppServices
+    @State private var confirming = false
+    @State private var cleared: Bool?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button("Clear Activity for All Agents…", role: .destructive) { confirming = true }
+                .controlSize(.small)
+            if let cleared {
+                if cleared {
+                    Text("Previous activity cleared.").settingsCaption()
+                } else {
+                    Label("Couldn’t clear activity. Check that the library is writable and try again.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .alert("Clear activity for all agents?", isPresented: $confirming) {
+            Button("Clear Activity", role: .destructive) {
+                do {
+                    try services.store.clearAgentActivity()
+                    cleared = true
+                } catch { cleared = false }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently removes all local activity log entries, including those for deleted connections. Connections and suggestions stay in place.")
+        }
+    }
+}
+
 /// Settings → Connected Agents.
 struct AgentsSettings: View {
     @EnvironmentObject private var services: AppServices
     @State private var clients: [AgentClient] = []
     @State private var detections: [AgentPreset: AgentSetup.Detection] = [:]
-    @State private var wizardPreset: AgentPreset?
+    @State private var setup: AgentSetupRoute?
     @State private var detailID: UUID?
     @State private var showAdvanced = false
     @State private var httpOn = Preferences.agentHTTPEnabled
     @State private var portText = String(Preferences.agentHTTPPort)
-    @State private var now = Date()
 
     private static let presets: [AgentPreset] = [.muse, .grokBot, .hermes, .other]
 
     var body: some View {
         SettingsPane {
             SettingsGroup(title: "Connected Agents") {
-                Toggle("Let agents on this Mac connect to ShadowNotes", isOn: Binding(get: { services.agentsEnabled }, set: { services.setAgentsEnabled($0) }))
-                    .toggleStyle(.switch)
-                Text("Off by default. When on, an agent you add here can search and read only the notebooks you share with it, and can suggest changes that wait for your approval. Agents can never delete anything, change their own permissions or reach other files. Switching this off disconnects every agent at once.")
+                Toggle(isOn: Binding(get: { services.agentsEnabled }, set: { services.setAgentsEnabled($0) })) {
+                    Text("Allow agent connections on this Mac")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch)
+                Text("Off by default. Agents can read only what you share. They can’t delete notes or change their permissions. You review every suggested change. Turning this off disconnects all agents.")
                     .settingsCaption()
                 if let error = services.bridgeError {
                     Label(error, systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Theme.danger)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if !services.agentsEnabled, clients.contains(where: { !$0.isRevoked }) {
-                    Label("Agents can’t connect while this is off.", systemImage: "pause.circle").font(.system(size: 12)).foregroundStyle(Theme.secondaryInk)
-                }
             }
 
             HStack {
-                Text("Agents").sectionLabelStyle()
+                Text(clients.isEmpty ? "Connection options" : "Your agents").sectionLabelStyle()
                 Spacer()
                 Menu {
-                    ForEach(Self.presets, id: \.self) { preset in Button(preset.displayName) { wizardPreset = preset } }
+                    ForEach(Self.presets, id: \.self) { preset in
+                        Button(preset == .muse ? "Muse — Manual Copy…" : preset.displayName) {
+                            setup = AgentSetupRoute(preset)
+                        }
+                    }
                 } label: { Label("Add Agent…", systemImage: "plus") }
                 .fixedSize()
             }
+            if !clients.isEmpty {
+                TimelineView(.periodic(from: .now, by: 30)) { clock in
+                    VStack(spacing: 0) {
+                        ForEach(clients) { client in
+                            if client.id != clients.first?.id { Divider().padding(.leading, 40) }
+                            Button { detailID = client.id } label: {
+                                AgentConnectionRow(client: client, enabled: services.agentsEnabled, now: clock.date)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Opens this agent’s details")
+                        }
+                    }
+                    .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).stroke(Theme.separator))
+                }
+                Text("Connection options").sectionLabelStyle()
+            }
             ForEach(Self.presets, id: \.self) { preset in presetCard(preset) }
+
+            SettingsGroup(title: "Activity log") {
+                Text("The local log keeps up to 5,000 entries, including activity from deleted connections. It records the client, time, tool and outcome without note text.").settingsCaption()
+                ClearAgentActivityButton()
+            }
 
             DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -73,16 +168,17 @@ struct AgentsSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { note in
             if let change = note.userInfo?["change"] as? StoreChange, change.scopes.contains(.agents) { reload() }
         }
-        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { now = $0 }
-        .sheet(item: Binding(get: { wizardPreset.map(PresetBox.init) }, set: { wizardPreset = $0?.preset })) { box in
-            AddAgentWizard(preset: box.preset, detection: detections[box.preset])
+        .sheet(item: $setup) { route in
+            switch route {
+            case .manualMuse: MuseCopyGuide()
+            case .connection(let preset): AddAgentWizard(preset: preset, detection: detections[preset])
+            }
         }
         .sheet(item: Binding(get: { detailID.map(IDBox.init) }, set: { detailID = $0?.id })) { box in
             AgentDetailView(clientID: box.id)
         }
     }
 
-    private struct PresetBox: Identifiable { let preset: AgentPreset; var id: String { preset.rawValue } }
     private struct IDBox: Identifiable { let id: UUID }
 
     private func reload() { clients = services.store.agentClients(includeRevoked: true) }
@@ -102,7 +198,6 @@ struct AgentsSettings: View {
     }
 
     private func presetCard(_ preset: AgentPreset) -> some View {
-        let mine = clients.filter { $0.preset == preset }
         let detection = detections[preset]
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
@@ -111,44 +206,54 @@ struct AgentsSettings: View {
                     if preset == .grokBot && d.installed {
                         let desktop = d.components.first { $0.name == "Grok Bot app" }
                         StatusPill(symbol: "desktopcomputer", text: desktop.map { "App " + ($0.version ?? "installed") } ?? "App not installed")
-                    } else {
-                        StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.installed ? (d.version.map { "Installed · \($0)" } ?? "Installed") : "Not installed")
+                    } else if d.installed {
+                        StatusPill(symbol: "desktopcomputer", text: d.version.map { "Installed · \($0)" } ?? "Installed")
                     }
                     StatusPill(symbol: AgentStatusStyle.symbol(d.support), text: d.connectorLabel, tint: d.support == .verifiedMCP ? Theme.success : Theme.secondaryInk)
                 }
                 Spacer()
-                Button("Add…") { wizardPreset = preset }.controlSize(.small).accessibilityLabel("Add \(preset.displayName)")
+                Button(preset == .muse ? "How to Copy…" : "Add…") { setup = AgentSetupRoute(preset) }
+                    .controlSize(.small)
+                    .accessibilityLabel(preset == .muse ? "How to copy a note to Muse" : "Add \(preset.displayName)")
             }
-            if let d = detection { Text(d.detail).settingsCaption() }
+            if preset == .muse { Text("Copy a note to Muse manually. You can leave agent connections off.").settingsCaption() }
+            else if let d = detection { Text(d.detail).settingsCaption() }
             else { Text("Checking what’s installed…").settingsCaption() }
-            if mine.isEmpty {
-                StatusPill(symbol: AgentConnectionState.notConnected.symbol, text: AgentConnectionState.notConnected.label)
-            }
-            ForEach(mine) { client in
-                Button { detailID = client.id } label: {
-                    HStack(spacing: 8) {
-                        let state = AgentStatusStyle.state(client, now: now)
-                        Image(systemName: state.symbol).foregroundStyle(state.tint).frame(width: 18).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(client.name).font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.ink)
-                            Text("\(state.label) · \(client.permission.label)").font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right").font(.system(size: 11)).foregroundStyle(Theme.tertiaryInk).accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Theme.list))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(client.name), \(AgentStatusStyle.state(client, now: now).label), \(client.permission.label)")
-                .accessibilityHint("Opens this agent’s details")
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
         .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).stroke(Theme.separator))
+    }
+}
+
+private struct AgentConnectionRow: View {
+    let client: AgentClient
+    let enabled: Bool
+    let now: Date
+
+    var body: some View {
+        let state = AgentStatusStyle.state(client, enabled: enabled, now: now)
+        HStack(spacing: 10) {
+            Image(systemName: state.symbol).foregroundStyle(state.tint).frame(width: 18).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(client.name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Text(state.label).font(.callout).foregroundStyle(state.tint).fixedSize()
+                }
+                if !client.isRevoked && !client.isExpired(at: now) {
+                    Text(AgentStatusStyle.scope(client)).font(.callout).foregroundStyle(Theme.secondaryInk)
+                    Text(client.sendsDataOffDevice ? "Shared content may leave this Mac" : "Marked as on-device by you")
+                        .font(.caption).foregroundStyle(Theme.secondaryInk)
+                }
+            }
+            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.tertiaryInk).accessibilityHidden(true)
+        }
+        .foregroundStyle(Theme.ink)
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -163,9 +268,22 @@ enum AgentStatusStyle {
         }
     }
 
-    static func state(_ client: AgentClient, now: Date = Date()) -> (label: String, symbol: String, tint: Color) {
+    static func scope(_ client: AgentClient) -> String {
+        var parts = [client.permission.label]
+        if client.includesInbox { parts.append("Inbox") }
+        let notebooks = client.notebookIDs.count, items = client.itemIDs.count
+        if notebooks > 0 { parts.append(notebooks == 1 ? "1 notebook" : "\(notebooks) notebooks") }
+        if items > 0 { parts.append(items == 1 ? "1 individual item" : "\(items) individual items") }
+        if parts.count == 1 { parts.append("Nothing shared") }
+        if client.allowsBinary { parts.append("File downloads allowed") }
+        return parts.joined(separator: " · ")
+    }
+
+    static func state(_ client: AgentClient, enabled: Bool, now: Date = Date()) -> (label: String, symbol: String, tint: Color) {
         if client.isRevoked { return ("Revoked", "xmark.circle", Theme.secondaryInk) }
         if client.isExpired(at: now) { return ("Expired", "clock.badge.xmark", Theme.secondaryInk) }
+        if client.isPaused { return ("Paused", "pause.circle", Theme.secondaryInk) }
+        if !enabled { return ("Connections off", "power", Theme.secondaryInk) }
         let s = client.connectionState(now: now)
         let tint: Color
         switch s {
@@ -187,7 +305,7 @@ struct AgentScopeEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle("Inbox (notes not in any notebook)", isOn: $includesInbox)
+            Toggle("Inbox (notes and boards outside notebooks)", isOn: $includesInbox)
             ForEach(ordered(), id: \.notebook.id) { entry in
                 Toggle(entry.notebook.name, isOn: Binding(
                     get: { notebookIDs.contains(entry.notebook.id) },
@@ -202,7 +320,7 @@ struct AgentScopeEditor: View {
 
     private var summary: String {
         let n = notebookIDs.count
-        if n == 0 && !includesInbox { return "Nothing is shared. The agent can connect but will find no notes." }
+        if n == 0 && !includesInbox { return "No notebooks or Inbox selected." }
         var parts: [String] = []
         if n > 0 { parts.append("\(n) notebook\(n == 1 ? "" : "s")") }
         if includesInbox { parts.append("the Inbox") }
@@ -236,6 +354,7 @@ struct PermissionPicker: View {
             .pickerStyle(.radioGroup).labelsHidden()
             Text(permission.explanation).settingsCaption()
             if permission >= .propose {
+                Text("Suggestions are saved locally for review. Rejected suggestions stay in History until removed. Only you can approve changes or delete notes.").settingsCaption()
                 Toggle("Allow downloads of copied files", isOn: $allowsBinary)
                 Text("The agent can read entire copied files in the shared scope without asking again. Linked originals stay private.").settingsCaption()
             }
@@ -255,7 +374,6 @@ struct TokenSetupView: View {
     let token: String
     @State private var useKeychain = false
     @State private var keychainError: String?
-    @State private var snippets: [AgentSetup.Snippet] = []
     @State private var copied: String?
 
     var body: some View {
@@ -268,19 +386,23 @@ struct TokenSetupView: View {
                     copyButton("token", token)
                 }
                 .padding(10).background(RoundedRectangle(cornerRadius: 8).fill(Theme.codeBackground))
-                Label("This is the only time the token is shown. ShadowNotes keeps a scrambled check value, not the token itself. If you lose it, use Rotate Token to get a new one.",
+                Label("This is the only time the token is shown. The workspace stores a check value. If you lose the token, use Rotate Token to get a new one.",
                       systemImage: "eye.slash").font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
             }
-            Toggle("Save the token in my Keychain instead of putting it in the agent’s settings", isOn: $useKeychain)
-                .onChange(of: useKeychain) { _, on in setKeychain(on) }
+            Toggle("Save the token in my Keychain instead of putting it in the agent’s settings",
+                   isOn: Binding(get: { useKeychain }, set: setKeychain))
             Text(useKeychain
-                 ? "The setup below now tells the helper to read the token from your Keychain. macOS will ask you to allow that the first time the agent connects."
-                 : "The setup below contains the token. Treat any file you paste it into like a password.")
+                 ? "The helper reads the token from your Keychain. macOS may ask you to allow access. Remove any earlier copies from the agent’s settings."
+                 : "The configuration contains your token. Keep it private and out of version control. Use Keychain for terminal commands.")
                 .settingsCaption()
             if let keychainError { Label(keychainError, systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Theme.danger) }
 
             Text("Setup").sectionLabelStyle()
-            Text("ShadowNotes does not change any other app’s settings. Copy what fits your agent and paste it yourself.").settingsCaption()
+            if client.preset == .muse {
+                Text("This older connection uses generic setup. Muse only supports manual copy here. Never paste this token into Muse.").settingsCaption()
+            } else {
+                Text("ShadowNotes does not change any other app’s settings. Copy what fits your agent and paste it yourself.").settingsCaption()
+            }
             if !FileManager.default.isExecutableFile(atPath: services.helperPath) {
                 Label("The helper program wasn’t found at the path below. This happens when ShadowNotes is run outside its app bundle; setup copied now will not work until it is run from the app.",
                       systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
@@ -307,13 +429,13 @@ struct TokenSetupView: View {
             Label("This agent will show “Connected” only after it really reaches ShadowNotes. Until then it stays “Setup needed”.",
                   systemImage: "info.circle").font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { rebuild() }
     }
 
     private func copyButton(_ id: String, _ text: String) -> some View {
         Button {
-            NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
-            copied = id
+            let pasteboard = NSPasteboard.general
+            _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
+            copied = pasteboard.setString(text, forType: .string) ? id : nil
         } label: { Label(copied == id ? "Copied" : "Copy", systemImage: copied == id ? "checkmark" : "doc.on.doc") }
         .controlSize(.small)
     }
@@ -324,22 +446,22 @@ struct TokenSetupView: View {
         if on {
             do { try KeychainStore.save(token: token, account: account) } catch {
                 keychainError = "The token couldn’t be saved in the Keychain. \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)"
-                useKeychain = false
+                return
             }
-        } else { _ = KeychainStore.delete(account: account) }
-        rebuild()
+        } else if !KeychainStore.delete(account: account) {
+            keychainError = "The token couldn’t be removed from your Keychain. Check Keychain access and try again."
+            return
+        }
+        copied = nil
+        useKeychain = on
     }
 
-    private func rebuild() {
-        let preset = client.preset, name = client.name, helper = services.helperPath
-        let account = useKeychain ? client.id.uuidString : nil
+    private var snippets: [AgentSetup.Snippet] {
         let defaultSocket = WorkspacePaths.default().agentSocket.path
         let socket = services.bridge.socketPath == defaultSocket ? nil : services.bridge.socketPath
-        let token = token
-        DispatchQueue.global(qos: .userInitiated).async {
-            let built = AgentSetup.snippets(for: preset, token: token, helperPath: helper, clientName: name, keychainAccount: account, socketPath: socket)
-            DispatchQueue.main.async { snippets = built }
-        }
+        return AgentSetup.settingsSnippets(for: client, token: token, useKeychain: useKeychain,
+                                           helperPath: services.helperPath, socketPath: socket)
+            .filter { $0.id != "muse-manual" }
     }
 }
 
@@ -421,7 +543,6 @@ struct AddAgentWizard: View {
             Text("A name for you to recognise it by. It appears next to anything this agent suggests.").settingsCaption()
         case 1:
             PermissionPicker(permission: $permission, allowsBinary: $allowsBinary)
-            Text("Whatever you choose, nothing an agent suggests is saved until you accept it, and no agent can delete notes.").settingsCaption()
         case 2:
             Text("Choose what \(name) may search and read. Nothing is shared unless you tick it.").font(.system(size: 13))
             AgentScopeEditor(includesInbox: $includesInbox, notebookIDs: $notebookIDs)
@@ -436,7 +557,7 @@ struct AddAgentWizard: View {
             Divider()
             Toggle("This agent may send what it reads to an online service", isOn: $offDevice)
             Text(offDevice
-                 ? "Most assistants process text on their maker’s servers. Anything this agent reads from the shared notebooks may leave this Mac. ShadowNotes cannot control what happens to it after that."
+                 ? "Most assistants process text on their maker’s servers. Anything this agent reads, including shared Inbox items and attachment text, may leave this Mac."
                  : "You’re noting that this agent runs entirely on this Mac. ShadowNotes cannot verify that; this setting is only a label for you.")
                 .settingsCaption()
             if !services.agentsEnabled {
@@ -464,16 +585,63 @@ struct AddAgentWizard: View {
 
 // MARK: - Agent detail
 
+/// Keep the permissions actually shown to the user independent of activity refreshes.
+struct AgentSettingsDraft {
+    private(set) var original: AgentClient?
+    var name = ""
+    var permission: AgentPermission = .readOnly
+    var allowsBinary = false
+    var includesInbox = false
+    var notebookIDs: Set<UUID> = []
+
+    init(_ client: AgentClient? = nil) {
+        guard let client else { return }
+        original = client
+        name = client.name
+        permission = client.permission
+        allowsBinary = client.allowsBinary
+        includesInbox = client.includesInbox
+        notebookIDs = Set(client.notebookIDs)
+    }
+
+    func conflicts(with current: AgentClient) -> Bool {
+        original?.hasSameSettings(as: current) == false
+    }
+
+    var hasEdits: Bool {
+        guard let original else { return false }
+        return name.trimmingCharacters(in: .whitespaces) != original.name || permission != original.permission ||
+            allowsBinary != original.allowsBinary || includesInbox != original.includesInbox ||
+            notebookIDs != Set(original.notebookIDs)
+    }
+
+    func save(in store: Store) throws {
+        guard let original else { throw StorageError.notFound("That agent") }
+        var updated = original
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if !trimmed.isEmpty { updated.name = trimmed }
+        updated.permission = permission
+        updated.allowsBinary = allowsBinary
+        updated.includesInbox = includesInbox
+        updated.notebookIDs = Array(notebookIDs)
+        try store.updateAgentClient(updated, expected: original)
+    }
+
+    mutating func togglePause(in store: Store) throws {
+        guard let original else { throw StorageError.notFound("That agent") }
+        var paused = original
+        paused.isPaused.toggle()
+        try store.updateAgentClient(paused, expected: original)
+        self.original = paused
+    }
+}
+
 struct AgentDetailView: View {
     @EnvironmentObject private var services: AppServices
     @Environment(\.dismiss) private var dismiss
     let clientID: UUID
     @State private var client: AgentClient?
-    @State private var name = ""
-    @State private var permission: AgentPermission = .readOnly
-    @State private var allowsBinary = false
-    @State private var includesInbox = false
-    @State private var notebookIDs: Set<UUID> = []
+    @State private var draft = AgentSettingsDraft()
     @State private var activity: [AgentActivity] = []
     @State private var newToken: String?
     @State private var confirmRevoke = false
@@ -494,8 +662,11 @@ struct AgentDetailView: View {
                         }
                         connection(client)
                         if !client.isRevoked {
-                            SettingsGroup(title: "Permission") { PermissionPicker(permission: $permission, allowsBinary: $allowsBinary) }
-                            SettingsGroup(title: "What it can read") { AgentScopeEditor(includesInbox: $includesInbox, notebookIDs: $notebookIDs) }
+                            SettingsGroup(title: "Permission") { PermissionPicker(permission: $draft.permission, allowsBinary: $draft.allowsBinary) }
+                            SettingsGroup(title: "What it can read") {
+                                AgentScopeEditor(includesInbox: $draft.includesInbox, notebookIDs: $draft.notebookIDs)
+                                    .id(draft.original?.notebookIDs)
+                            }
                             if !client.itemIDs.isEmpty {
                                 Text("\(client.itemIDs.count) individually shared item\(client.itemIDs.count == 1 ? "" : "s") also stay shared.").settingsCaption()
                             }
@@ -506,6 +677,14 @@ struct AgentDetailView: View {
                     .padding(22)
                 }
                 Divider()
+                if !client.isRevoked, draft.conflicts(with: client) {
+                    HStack {
+                        Text("Settings changed elsewhere. Reload to discard unsaved edits and review the latest permissions.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Reload") { load(resetFields: true) }
+                    }.padding(.horizontal, 22).padding(.top, 12)
+                }
                 footer(client)
             } else {
                 EmptyStateView(symbol: "questionmark.circle", title: "This agent is gone", message: "It may have been deleted.")
@@ -514,7 +693,7 @@ struct AgentDetailView: View {
         }
         .frame(width: 580, height: 600)
         .background(Theme.paper)
-        .onAppear { load(resetFields: true) }
+        .onAppear { load(resetFields: draft.original == nil) }
         .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { note in
             if let change = note.userInfo?["change"] as? StoreChange, change.scopes.contains(.agents) { load(resetFields: false) }
         }
@@ -527,18 +706,21 @@ struct AgentDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: { Text("The current token stops working immediately. You’ll need to paste the new one into the agent’s settings.") }
         .alert("Delete \(client?.name ?? "this agent")?", isPresented: $confirmDelete) {
-            Button("Delete", role: .destructive) { services.store.deleteAgentClient(clientID); dismiss() }
+            Button("Delete", role: .destructive) {
+                if services.store.deleteAgentClient(clientID) { dismiss() }
+                else { error = "The connection couldn’t be deleted. Check available space and try again." }
+            }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This removes the revoked connection from the list. Its past suggestions and activity log entries are kept.") }
     }
 
     private func header(_ client: AgentClient) -> some View {
-        let state = AgentStatusStyle.state(client)
+        let state = AgentStatusStyle.state(client, enabled: services.agentsEnabled)
         return HStack(alignment: .firstTextBaseline, spacing: 10) {
             if client.isRevoked {
                 Text(client.name).font(.system(size: 18, weight: .semibold, design: .serif))
             } else {
-                TextField("Name", text: $name).textFieldStyle(.plain).font(.system(size: 18, weight: .semibold, design: .serif))
+                TextField("Name", text: $draft.name).textFieldStyle(.plain).font(.system(size: 18, weight: .semibold, design: .serif))
                     .accessibilityLabel("Agent name")
             }
             Spacer()
@@ -592,7 +774,7 @@ struct AgentDetailView: View {
 
     private func activityGroup(_ client: AgentClient) -> some View {
         SettingsGroup(title: "Recent activity") {
-            if activity.isEmpty { Text("No requests from this agent yet.").settingsCaption() }
+            if activity.isEmpty { Text("No activity to show for this agent.").settingsCaption() }
             ForEach(activity.prefix(40)) { entry in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: entry.succeeded ? "checkmark" : "xmark.octagon").font(.system(size: 10))
@@ -608,7 +790,7 @@ struct AgentDetailView: View {
             }
             Text("The log records what was asked for and how much was returned, never the note text itself.").settingsCaption()
             if !activity.isEmpty {
-                Button("Clear Activity for All Agents") { services.store.clearAgentActivity(); load(resetFields: false) }.controlSize(.small)
+                ClearAgentActivityButton()
             }
         }
     }
@@ -619,61 +801,76 @@ struct AgentDetailView: View {
                 Button("Delete…", role: .destructive) { confirmDelete = true }
             } else {
                 Button(client.isPaused ? "Resume" : "Pause") { togglePause() }
+                    .disabled(draft.conflicts(with: client))
                     .help(client.isPaused ? "Let this agent connect again" : "Temporarily refuse this agent without revoking its token")
                 Button("Rotate Token…") { confirmRotate = true }
                 Button("Revoke…", role: .destructive) { confirmRevoke = true }
             }
             Spacer()
-            if !client.isRevoked, hasEdits(client) { Button("Save Changes") { save() } }
-            Button("Done") {
-                if let c = self.client, !c.isRevoked, hasEdits(c) {
-                    guard save() else { return }
-                }
-                dismiss()
-            }.keyboardShortcut(.defaultAction)
+            if !client.isRevoked, draft.hasEdits, !draft.conflicts(with: client) {
+                Button("Save Changes") { save() }
+            }
+            if draft.conflicts(with: client) && draft.hasEdits {
+                Button("Discard and Close") { dismiss() }
+            } else {
+                Button("Done") {
+                    if !client.isRevoked, draft.hasEdits, !save() { return }
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
         }
         .padding(.horizontal, 22).padding(.vertical, 14)
-    }
-
-    private func hasEdits(_ c: AgentClient) -> Bool {
-        name.trimmingCharacters(in: .whitespaces) != c.name || permission != c.permission || allowsBinary != c.allowsBinary || includesInbox != c.includesInbox || notebookIDs != Set(c.notebookIDs)
     }
 
     private func load(resetFields: Bool) {
         client = services.store.agentClient(clientID)
         activity = services.store.agentActivity(clientID: clientID, limit: 60)
-        if resetFields, let c = client {
-            name = c.name; permission = c.permission; allowsBinary = c.allowsBinary; includesInbox = c.includesInbox; notebookIDs = Set(c.notebookIDs)
+        if resetFields {
+            draft = AgentSettingsDraft(client)
+            error = nil
         }
+        if client?.isRevoked != false { newToken = nil }
     }
 
     @discardableResult
     private func save() -> Bool {
-        guard var c = services.store.agentClient(clientID) else { return false }
-        let trimmed = name.trimmingCharacters(in: .whitespaces)
-        if !trimmed.isEmpty { c.name = trimmed }
-        c.permission = permission; c.allowsBinary = allowsBinary; c.includesInbox = includesInbox; c.notebookIDs = Array(notebookIDs)
-        do { try services.store.updateAgentClient(c); error = nil; load(resetFields: true); return true }
-        catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription; return false }
+        do {
+            try draft.save(in: services.store)
+            load(resetFields: true)
+            return true
+        } catch {
+            reportUpdateFailure(error)
+            return false
+        }
     }
 
     private func togglePause() {
-        guard var c = services.store.agentClient(clientID) else { return }
-        c.isPaused.toggle()
-        do { try services.store.updateAgentClient(c); load(resetFields: false) }
-        catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+        do {
+            try draft.togglePause(in: services.store)
+            error = nil
+            load(resetFields: false)
+        } catch { reportUpdateFailure(error) }
+    }
+
+    private func reportUpdateFailure(_ failure: Error) {
+        error = failure.localizedDescription
+        if (failure as? StorageError)?.code == "revision_conflict" { load(resetFields: false) }
     }
 
     private func rotate() {
         do {
-            _ = KeychainStore.delete(account: clientID.uuidString)
             newToken = try services.store.rotateAgentToken(clientID)
+            _ = KeychainStore.delete(account: clientID.uuidString)
             load(resetFields: false)
         } catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
     }
 
     private func revoke() {
-        services.store.revokeAgentClient(clientID)
+        guard services.store.revokeAgentClient(clientID) else {
+            services.setAgentsEnabled(false)
+            error = "Revocation couldn’t be saved. All connections have been switched off. Retry before enabling them again."
+            return
+        }
         _ = KeychainStore.delete(account: clientID.uuidString)
         newToken = nil
         load(resetFields: false)

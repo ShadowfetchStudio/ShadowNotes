@@ -1,15 +1,25 @@
 # XcodeGen project description. Generate with: xcodegen generate
 name: ShadowNotes
+configs:
+  Debug: debug
+  DebugQA: debug
+  Release: release
 options:
   bundleIdPrefix: studio.shadowfetch
   deploymentTarget:
     macOS: "14.0"
   createIntermediateGroups: true
 settings:
+  configs:
+    DebugQA:
+      SHADOWNOTES_QA_SUFFIX: .QA
+    Release:
+      # Keep Xcode's debugger entitlement out of the app and the embedded helper.
+      CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "5"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
@@ -37,10 +47,9 @@ targets:
           subpath: Contents/Helpers
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: studio.shadowfetch.ShadowNotes
+        PRODUCT_BUNDLE_IDENTIFIER: studio.shadowfetch.ShadowNotes$(SHADOWNOTES_QA_SUFFIX)
         PRODUCT_NAME: ShadowNotes
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_ENTITLEMENTS: App/ShadowNotes.entitlements
         ENABLE_APP_SANDBOX: NO
     info:
@@ -75,25 +84,41 @@ targets:
   ShadowNotesUITests:
     type: bundle.ui-testing
     platform: macOS
-    sources: [UITests]
+    sources: [UITests, Tests/EditorTests/MediaFixtures.swift]
     dependencies:
       - target: ShadowNotes
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: studio.shadowfetch.ShadowNotesUITests
+        PRODUCT_BUNDLE_IDENTIFIER: studio.shadowfetch.ShadowNotesUITests$(SHADOWNOTES_QA_SUFFIX)
         TEST_TARGET_NAME: ShadowNotes
         ENABLE_HARDENED_RUNTIME: NO
         GENERATE_INFOPLIST_FILE: YES
+  ShadowNotesUITestCompanion:
+    type: application
+    platform: macOS
+    sources: [UITestFixtures]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: studio.shadowfetch.ShadowNotesCompanion$(SHADOWNOTES_QA_SUFFIX)
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_APP_SANDBOX: YES
+        SKIP_INSTALL: YES
 schemes:
   ShadowNotes:
     build:
       targets:
         ShadowNotes: all
         ShadowNotesUITests: [test]
+        ShadowNotesUITestCompanion: [test]
     run:
       config: Debug
     test:
-      config: Debug
+      config: DebugQA
+      environmentVariables:
+        SHADOWNOTES_SOAK_SECONDS: $(SHADOWNOTES_SOAK_SECONDS)
+        SHADOWNOTES_CAPTURE_RELAY: $(SHADOWNOTES_CAPTURE_RELAY)
+        SHADOWNOTES_COMPANION: $(BUILT_PRODUCTS_DIR)/ShadowNotesUITestCompanion.app
+        SHADOWNOTES_QA_SUFFIX: $(SHADOWNOTES_QA_SUFFIX)
       targets: [ShadowNotesUITests]
     archive:
       config: Release

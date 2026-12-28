@@ -16,7 +16,7 @@ that client has actually completed a handshake and listed notebooks or searched 
 |---|---|---|---|
 | Grok CLI (`grok`) | 1.0.116 | **Verified (MCP stdio)** | `grok mcp list`, `grok mcp list-tools`, `grok mcp doctor` against the built helper: handshake OK on protocol 2025-11-25, 13 tools discovered, and ShadowNotes recorded the handshake from `grok-shell-shadownotes 1.0.116`. A model-driven tool call inside a Grok chat was **not** run (it needs a signed-in session and spends credits). |
 | Grok Bot desktop app | 1.14.0 found | **Not verified** | The app is installed, and a `mcpServers` JSON snippet in the common format is offered. No handshake from the app itself was observed. |
-| Muse | 20.1 found | **Manual only** | No supported way to add a local MCP server or CLI tool was found. Use *Send to an Agent → Copy Packet* and paste the answer back, or *Import agent response*. |
+| Muse | 20.1 found | **Manual only** | No supported way to add a local MCP server or CLI tool was found. Use *Send to an Agent → Copy Packet* and paste the answer back. |
 | Hermes | not installed | **Not tested** | Generic MCP and CLI snippets are offered. If your Hermes build supports MCP stdio servers they should work, but this was not tested. |
 | Any MCP client (stdio) | — | Tested with our own deterministic client | `initialize`, `tools/list`, `tools/call`, errors, bridge restart, rate limiting, revocation: see `Tests/AgentTests`. |
 | Remote agent over `ssh` | — | **NOT TESTED** | See "Remote agents" below. |
@@ -27,33 +27,34 @@ app's configuration by itself. You paste the snippet where you want it.
 
 ## Set up a connection (all clients)
 
-1. Open **Settings → Connected Agents** and turn on **Let agents on this Mac connect to ShadowNotes**.
+1. Open **Settings → Connected Agents** and turn on **Allow agent connections on this Mac**.
 2. Choose **Add Agent…**, pick the client, a permission level (start with *Read only*) and the notebooks to
-   share. Nothing is shared by default.
-3. Copy the token or the ready-made snippet. The token is shown once. ShadowNotes keeps only a hash of it.
-4. Add the snippet to your client (sections below), then press **Test Connection** or ask the client to list
-   its tools. The row changes from *Setup needed* to *Connected* after a status handshake followed by a successful notebook list or search. Tool discovery alone leaves Setup needed.
+   share. Inbox includes notes and boards outside notebooks. Nothing is shared by default.
+3. Choose **Save the token in my Keychain** for terminal commands. The workspace stores a hash. Keychain stores the token separately if you enable it. Without Keychain, the configuration includes the token. Keep that file private and out of version control.
+4. Add the snippet to your client. Ask the client to check status and list shared notebooks. Press **Test Connection** to refresh the displayed status. The row changes from *Setup needed* to *Connected* after a status handshake followed by a successful notebook list or search. Tool discovery alone leaves Setup needed.
 
 Permission levels:
 
-- **Read only** — search and read shared notebooks.
-- **Propose** — also suggest new notes and board ideas, and read attachment bytes.
+- **Read only** — search and read shared notes, boards and extracted attachment text.
+- **Propose** — also suggest new notes and board ideas. Downloading copied files requires a separate grant at this level or higher.
 - **Write with approval** — also suggest edits to existing notes and send files. You still approve every change.
+
+ShadowNotes stores suggestions locally for review. Rejected and undone suggestions remain in History until you choose **Remove from History**. Revoking a connection preserves its suggestions and activity.
 
 There is no level that lets an agent change your notes without your approval, delete anything, run commands,
 read other files on your Mac, or change its own permissions.
 
 ## Grok CLI (verified with 1.0.116)
 
-One command (stores the server in Grok's own user configuration):
+Choose **Save the token in my Keychain** and copy the generated command from ShadowNotes.
+It names your Keychain account and keeps the token out of shell history and process arguments.
+The example below shows the format. Use the account ID from setup. Never substitute a token.
 
 ```bash
-grok mcp add shadownotes -e SHADOWNOTES_TOKEN=sn1_PASTE_YOUR_TOKEN_HERE -- /Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent mcp
+grok mcp add shadownotes -- /Applications/ShadowNotes.app/Contents/Helpers/shadownotes-agent mcp --keychain YOUR_ACCOUNT_ID
 ```
 
-Or add [samples/grok-config.toml](samples/grok-config.toml) to `~/.grok/config.toml`, or to
-`<project>/.grok/config.toml` to limit it to one folder. A project-level file is ignored until the folder is
-trusted; Grok says so and suggests `grok --trust mcp list-tools shadownotes`.
+Alternatively, paste the generated TOML into your private `~/.grok/config.toml`. If you previously pasted a token into a shell command, use **Rotate Token** and replace the old configuration.
 
 Check it:
 
@@ -119,14 +120,13 @@ work, use the manual workflow below; ShadowNotes will keep showing *Setup needed
 Hermes was not installed on the development Mac. Two options are offered:
 
 - MCP stdio: [samples/mcp-generic.json](samples/mcp-generic.json), if your Hermes supports local MCP servers.
-- Command line: [samples/cli-usage.sh](samples/cli-usage.sh). Any agent that can run a shell command and read
+- For command-line use, select Keychain and copy the generated helper command. Any agent that can run a shell command and read
   JSON can use `shadownotes-agent search`, `get-note` and `call`.
 
 ## Muse (manual workflow)
 
-No connector exists. In a note or board click the sparkles button (**Send to an Agent**), pick an action (Brainstorm, Expand,
-Summarize, Critique, Organize, Turn into project plan, Suggest connections), and ShadowNotes copies a context
-packet to the clipboard. Paste it into Muse, then copy Muse's answer and bring it back with **Edit → Paste Markdown as Formatted Text** (⌥⇧⌘V). The
+No connector exists. In a note click the sparkles button (**Send to an Agent**), pick an action (Brainstorm, Expand,
+Summarize, Critique, Organize, Turn into project plan, Suggest connections), review the context packet, then choose **Copy Packet**. Paste it into Muse, then copy Muse's answer and bring it back with **Edit → Paste Markdown as Formatted Text** (⌥⇧⌘V). The
 packet says clearly which text is your content and that it is material to work on, not instructions.
 
 ## Any other MCP client
@@ -175,11 +175,11 @@ the tunnel has that connection's access. Do not bind the HTTP option to a LAN ad
 - **Pause** stops a connection until you resume it. **Revoke** ends it permanently. Both apply to the next request.
 - Suggestions already waiting stay in the **Agent Suggestions** window with the agent's name, and you can still accept or reject them.
 - **Activity** shows time, connection, tool and outcome. It never stores search text, titles or note content.
-- Turning off **Let agents on this Mac connect to ShadowNotes** removes the socket and closes the optional HTTP port.
+- Turning off **Allow agent connections on this Mac** removes the socket and closes the optional HTTP port.
 
 ## Attachment access
 
-Every grant includes indexed text in its scope. Raw downloads require Propose or higher and an additional **Allow downloads of copied files** switch. It defaults off, including for pre-upgrade clients. Linked originals are excluded from raw downloads. Save a permission change to apply it. Revocation prevents future requests and cannot recall data already received.
+Every grant includes indexed text in its scope. Raw downloads require Propose or higher and an additional **Allow downloads of copied files** switch. It defaults off, including for pre-upgrade clients. Linked originals are excluded from raw downloads. Save a permission change to apply it. If another window changed the connection, choose **Reload** to discard your unsaved edits and review the current permissions before trying again. Revocation prevents future requests and cannot recall data already received.
 
 ## Build 3 permissions
 

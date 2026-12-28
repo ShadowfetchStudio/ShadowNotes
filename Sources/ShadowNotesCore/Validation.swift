@@ -10,6 +10,8 @@ public struct ValidationError: Error, LocalizedError, Equatable, Sendable {
 /// Limits and sanitizers shared by the UI, importers and the agent service.
 public enum Limits {
     public static let maxTitleLength = 300
+    public static let maxMediaTextLength = 2_000
+    public static let maxCodeLanguageLength = 40
     public static let maxBlocksPerNote = 5_000
     public static let maxBlockTextLength = 100_000
     public static let maxTagLength = 60
@@ -37,29 +39,61 @@ public enum Validation {
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while name.hasPrefix(".") { name.removeFirst() }
         if name.isEmpty || name == "." || name == ".." { name = fallback }
-        if name.count > Limits.maxFilenameLength {
+        // A single emoji can occupy several UTF-16 units and many UTF-8 bytes.
+        // Reserve room for a collision suffix and extension on portable volumes.
+        if name.utf8.count > Limits.maxFilenameLength {
             let ext = (name as NSString).pathExtension
-            let stem = (name as NSString).deletingPathExtension
-            let keep = max(1, Limits.maxFilenameLength - ext.count - 1)
-            name = String(stem.prefix(keep)) + (ext.isEmpty ? "" : "." + ext.prefix(20))
+            let suffix = ext.isEmpty || ext.utf8.count > 40 ? "" : "." + ext
+            let stem = suffix.isEmpty ? name : (name as NSString).deletingPathExtension
+            var prefix = ""
+            for character in stem {
+                guard prefix.utf8.count + character.utf8.count + suffix.utf8.count <= Limits.maxFilenameLength else { break }
+                prefix.append(character)
+            }
+            name = (prefix.isEmpty ? "Untitled" : prefix) + suffix
         }
         return name
     }
 
-    public static func cleanTitle(_ raw: String) -> String {
+    private static func normalizedTitle(_ raw: String) -> String {
         let oneLine = raw.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ")
-        let stripped = String(oneLine.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
-        return String(stripped.trimmingCharacters(in: .whitespaces).prefix(Limits.maxTitleLength))
+        let stripped = String(oneLine.unicodeScalars.filter {
+            $0 == "\u{200D}" || $0 == "\u{200C}" || !CharacterSet.controlCharacters.contains($0)
+        })
+        return stripped.trimmingCharacters(in: .whitespaces)
+    }
+
+    public static func cleanTitle(_ raw: String) -> String {
+        String(normalizedTitle(raw).prefix(Limits.maxTitleLength))
+    }
+
+    public static func validatedTitle(_ raw: String) throws -> String {
+        let title = normalizedTitle(raw)
+        guard title.count <= Limits.maxTitleLength else {
+            throw ValidationError("too_large", "Shorten the title to \(Limits.maxTitleLength) characters or fewer.")
+        }
+        return title
     }
 
     /// Normalizes a tag: trimmed, no leading #, no commas or newlines, lower-cased for identity.
-    public static func normalizeTag(_ raw: String) -> String? {
+    private static func tagIdentity(_ raw: String) -> String {
         var t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while t.hasPrefix("#") { t.removeFirst() }
         t = t.replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "\n", with: " ")
-        t = t.split(separator: " ").joined(separator: "-").lowercased()
-        t = String(t.prefix(Limits.maxTagLength))
+        return t.split(separator: " ").joined(separator: "-").lowercased()
+    }
+
+    public static func normalizeTag(_ raw: String) -> String? {
+        let t = String(tagIdentity(raw).prefix(Limits.maxTagLength)).precomposedStringWithCanonicalMapping
         return t.isEmpty ? nil : t
+    }
+
+    /// An editor can ask for a correction before long names collapse into one tag.
+    package static func validateTagEntry(_ raw: String) throws {
+        let name = tagIdentity(raw)
+        guard !name.isEmpty, name.count <= Limits.maxTagLength else {
+            throw ValidationError("invalid_argument", "Enter tag names of 1 to \(Limits.maxTagLength) characters.")
+        }
     }
 
     public static func normalizeTags(_ raw: [String]) -> [String] {
@@ -132,10 +166,19 @@ public enum Validation {
                 b.table = normalizedRows
             } else { b.table = [] }
             if !b.kind.isText { b.runs = [] }
-            b.language = b.kind == .code ? String(b.language.replacingOccurrences(of: "\u{0}", with: "").prefix(40)) : ""
+            b.language = b.kind == .code ? b.language.replacingOccurrences(of: "\u{0}", with: "") : ""
+            guard b.language.count <= Limits.maxCodeLanguageLength else {
+                throw ValidationError("too_large", "Shorten the code language to \(Limits.maxCodeLanguageLength) characters or fewer.")
+            }
             if b.kind.isMedia {
-                b.caption = String(b.caption.replacingOccurrences(of: "\u{0}", with: "").prefix(2_000))
-                b.altText = String(b.altText.replacingOccurrences(of: "\u{0}", with: "").prefix(2_000))
+                b.caption = b.caption.replacingOccurrences(of: "\u{0}", with: "")
+                b.altText = b.altText.replacingOccurrences(of: "\u{0}", with: "")
+                guard b.caption.count <= Limits.maxMediaTextLength else {
+                    throw ValidationError("too_large", "Shorten the media caption to \(Limits.maxMediaTextLength) characters or fewer.")
+                }
+                guard b.altText.count <= Limits.maxMediaTextLength else {
+                    throw ValidationError("too_large", "Shorten the image description to \(Limits.maxMediaTextLength) characters or fewer.")
+                }
             } else {
                 b.caption = ""
                 b.altText = ""

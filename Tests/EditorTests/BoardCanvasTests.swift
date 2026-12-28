@@ -2,7 +2,7 @@ import XCTest
 import AppKit
 import SwiftUI
 import ShadowNotesCore
-import ShadowNotesStorage
+@testable import ShadowNotesStorage
 @testable import ShadowNotesUI
 
 final class BoardCanvasGeometryTests: XCTestCase {
@@ -319,6 +319,70 @@ final class BoardCanvasModelTests: XCTestCase {
         return model
     }
 
+    func testBoardPastedBitmapIsVerifiedByteForByteAndUndoable() throws {
+        let board = try makeModel()
+        let paste = NSPasteboard.withUniqueName()
+        defer { paste.releaseGlobally() }
+        let tiff = try Data(contentsOf: MediaFixtures.still(in: root, type: .tiff))
+        XCTAssertTrue(paste.setData(tiff, forType: .tiff))
+        XCTAssertTrue(board.insert(from: paste, at: .zero))
+        let node = try XCTUnwrap(board.document.nodes.first)
+        let attachment = try XCTUnwrap(node.attachmentID.flatMap(store.attachment))
+        let actual = try Data(contentsOf: XCTUnwrap(store.resolve(attachment).url))
+        XCTAssertTrue(tiff == actual, "A TIFF should remain a TIFF")
+        XCTAssertEqual(attachment.pixelWidth, 960)
+        XCTAssertEqual(attachment.pixelHeight, 540)
+        board.undoManager.undo()
+        XCTAssertTrue(try store.board(board.boardID).document.nodes.isEmpty)
+        board.undoManager.redo()
+        XCTAssertEqual(try store.board(board.boardID).document.nodes.first?.attachmentID, attachment.id)
+        paste.clearContents()
+        XCTAssertTrue(paste.setData(Data([137, 80, 78, 71, 13, 10, 26, 10, 0]), forType: .png))
+        XCTAssertFalse(board.insert(from: paste, at: .zero))
+        XCTAssertEqual(board.document.nodes.count, 1)
+        XCTAssertEqual(services.banner?.isError, true)
+        XCTAssertEqual(try store.db.first("SELECT count(*) AS n FROM attachments") { $0.int("n") }, 1)
+    }
+
+    func testBoardRejectsSilentTextTruncation() throws {
+        let board = try makeModel()
+        let paste = NSPasteboard.withUniqueName()
+        defer { paste.releaseGlobally() }
+        let original = String(repeating: "x", count: Limits.maxNodeTextLength + 1)
+        XCTAssertTrue(paste.setString(original, forType: .string))
+        XCTAssertFalse(board.insert(from: paste, at: .zero))
+        XCTAssertEqual(services.banner?.isError, true)
+        XCTAssertTrue(board.document.nodes.isEmpty)
+        XCTAssertTrue(try store.board(board.boardID).document.nodes.isEmpty)
+        XCTAssertEqual(paste.string(forType: .string), original)
+    }
+
+    func testBoardFileDropRejectsRemovedDestinationAndReleasesOnlyNewObjects() throws {
+        let model = try makeModel()
+        let outside = root.deletingLastPathComponent().appendingPathComponent("BoardSource-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let image = try MediaFixtures.still(in: outside)
+        let bytes = try Data(contentsOf: image)
+        let paste = NSPasteboard.withUniqueName()
+        defer { paste.releaseGlobally() }
+        XCTAssertTrue(paste.writeObjects([image as NSURL]))
+        XCTAssertTrue(model.insert(from: paste, at: .zero))
+        XCTAssertTrue(services.hasPendingInsertions)
+        XCTAssertTrue(store.trashItems([model.boardID]))
+        let done = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            MainActor.assumeIsolated {
+                !self.services.hasPendingInsertions && (self.services.banner != nil ||
+                    (try? self.store.db.first("SELECT count(*) AS n FROM attachments") { $0.int("n") }) == 1)
+            }
+        }, object: nil)
+        wait(for: [done], timeout: 8)
+        XCTAssertTrue(try store.board(model.boardID).document.nodes.isEmpty)
+        XCTAssertNotNil(services.banner)
+        XCTAssertEqual(try store.db.first("SELECT count(*) AS n FROM attachments") { $0.int("n") }, 0)
+        XCTAssertEqual(try Data(contentsOf: image), bytes)
+    }
+
     func testEveryMutationPersistsAndUndoes() throws {
         let model = try makeModel()
         let a = try XCTUnwrap(model.addNode(.text, at: CGPoint(x: 100, y: 100), edit: false))
@@ -475,6 +539,112 @@ final class BoardCanvasModelTests: XCTestCase {
         XCTAssertFalse(reopened.undoManager.canUndo, "moving the view is not an edit")
     }
 
+    func testReplaceWhileBoardIsOpenRejectsLatePanAndRestoresFraming() throws {
+        let original = BoardViewport(x: 37, y: -48, zoom: 1.35)
+        let moved = BoardCamera(x: -500, y: 200, zoom: 0.65)
+        let model = try makeModel(BoardDocument(nodes: [BoardNode(x: 100, y: 50)], viewport: original))
+        let zip = root.appendingPathComponent("board.zip")
+        try store.exportArchive(to: zip)
+        model.camera = moved
+        model.flushViewport()
+        // Simulate another window's pending pan at the instant Replace commits.
+        model.camera = BoardCamera(x: 70, y: 60, zoom: 1.4)
+        XCTAssertEqual(try store.importArchive(from: zip, collisions: .replace).preservedBoards, 1)
+        model.flushViewport()
+        XCTAssertEqual(try store.board(model.boardID).document.viewport, original)
+        model.reloadFromStore()
+        XCTAssertEqual(model.camera, BoardCamera(original))
+        XCTAssertEqual(model.viewportState.camera, model.camera)
+        model.flush()
+        let reopened = BoardModel(boardID: model.boardID, services: services)
+        XCTAssertEqual(reopened.camera, BoardCamera(original))
+        let saved = try XCTUnwrap(store.items(in: .boards).first { $0.id != model.boardID })
+        XCTAssertEqual(try store.board(saved.id).document.viewport, moved.viewport)
+    }
+
+    func testReplaceWithSameSavedViewportCancelsPendingPanThroughCoalescedNotification() async throws {
+        let archived = BoardViewport(x: 14, y: 80, zoom: 1.5)
+        let model = try makeModel(BoardDocument(nodes: [BoardNode(x: 20, y: 50)], viewport: archived))
+        let zip = root.appendingPathComponent("same-view.zip")
+        try store.exportArchive(to: zip)
+        model.camera = BoardCamera(x: -399, y: 2, zoom: 0.75)
+        let result = try store.importArchive(from: zip, collisions: .replace)
+        XCTAssertEqual(result.replaced, 1)
+        let revision = try XCTUnwrap(store.item(model.boardID)?.revision)
+        XCTAssertNotEqual(model.item?.revision, revision)
+        // Another writer's notification joins the same main-queue delivery.
+        _ = try store.createNote(in: nil, title: "Adjacent change")
+        for _ in 0..<200 where model.item?.revision != revision {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(model.item?.revision, revision)
+        XCTAssertEqual(model.camera, BoardCamera(archived))
+        model.flush()
+        XCTAssertEqual(try store.board(model.boardID).document.viewport, archived)
+    }
+
+    func testLiveBoardUndoAndRedoProtectOldCopiedMediaAcrossCleanupAndReopen() throws {
+        let day: TimeInterval = 86_400
+        store.now = { Date(timeIntervalSince1970: day) }
+        let bytes = Data("only copy".utf8)
+        let file = try store.importData(bytes, filename: "proof.txt")
+        let card = BoardNode(kind: .file, x: 100, y: 100, attachmentID: file.id)
+        let model = try makeModel(BoardDocument(nodes: [card]))
+        store.now = { Date(timeIntervalSince1970: 9 * day) }
+        // AppKit can autorelease discarded undo actions until the event ends.
+        try autoreleasepool {
+            model.select([card.id])
+            model.run(.delete)
+            XCTAssertTrue(try store.board(model.boardID).document.nodes.isEmpty)
+            XCTAssertEqual(store.collectGarbage(), 0)
+            let peer = try Store(paths: store.paths)
+            defer { peer.close() }
+            peer.now = { Date(timeIntervalSince1970: 18 * day) }
+            XCTAssertEqual(peer.collectGarbageReportingFailures().freedBytes, 0)
+            model.undoManager.undo()
+            XCTAssertEqual(try peer.board(model.boardID).document.nodes.first?.attachmentID, file.id)
+            let reopened = try XCTUnwrap(peer.attachment(file.id))
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(peer.resolve(reopened).url)), bytes)
+            model.undoManager.redo()
+            XCTAssertTrue(try peer.board(model.boardID).document.nodes.isEmpty)
+            XCTAssertEqual(peer.collectGarbage(), 0)
+            model.undoManager.removeAllActions()
+        }
+        let peer = try Store(paths: store.paths)
+        defer { peer.close() }
+        peer.now = { Date(timeIntervalSince1970: 18 * day) }
+        XCTAssertEqual(try peer.db.scalarInt("SELECT COUNT(*) FROM meta WHERE key GLOB 'boardUndoMedia:v1:*'"), 0)
+        XCTAssertEqual(peer.collectGarbage(), Int64(bytes.count))
+    }
+
+    func testDeletingNoteAttachmentBeforeFirstAutosaveKeepsBytesForUndoAfterCleanup() throws {
+        let day: TimeInterval = 86_400
+        store.now = { Date(timeIntervalSince1970: day) }
+        let bytes = Data("note attachment".utf8)
+        let file = try store.importData(bytes, filename: "receipt.txt")
+        let block = ContentBlock(kind: .file, attachmentID: file.id)
+        let note = try store.createNote(in: nil, blocks: [ContentBlock(.paragraph, "before"), block, ContentBlock(.paragraph, "after")])
+        let editor = NoteEditorModel(noteID: note.id, services: services)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        let scroll = NSScrollView(frame: try XCTUnwrap(window.contentView).bounds)
+        scroll.documentView = editor.textView
+        window.contentView = scroll
+        window.makeFirstResponder(editor.textView)
+        defer { window.contentView = nil }
+        XCTAssertTrue(store.revisions(of: note.id).isEmpty)
+        editor.textView.removeEmbed(block.id)
+        editor.flush()
+        XCTAssertTrue(store.itemIDs(referencing: file.id).isEmpty)
+        XCTAssertEqual(store.revisions(of: note.id).count, 1)
+        store.now = { Date(timeIntervalSince1970: 9 * day) }
+        XCTAssertEqual(store.collectGarbage(), 0)
+        editor.textView.undoManager?.undo()
+        editor.flush()
+        XCTAssertEqual(try store.note(note.id).blocks.compactMap(\.attachmentID), [file.id])
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(store.resolve(file).url)), bytes)
+    }
+
     func testMissingBoardShowsAnError() {
         let model = BoardModel(boardID: UUID(), services: services)
         XCTAssertNotNil(model.loadError)
@@ -540,6 +710,238 @@ final class BoardCanvasInteractionTests: XCTestCase {
     }
 
     private func saved() throws -> BoardDocument { try store.board(model.boardID).document }
+
+    func testEscapeCancelsAnActualPreviewWithoutAnUndoStep() throws {
+        let a = BoardNode(x: 100, y: 100, text: "A")
+        try open(BoardDocument(nodes: [a]))
+        model.select([a.id])
+        for start in [CGPoint(x: 150, y: 140), CGPoint(x: 300, y: 196)] {
+            let end = CGPoint(x: start.x + 75, y: start.y + 60)
+            mouse(.leftMouseDown, start)
+            mouse(.leftMouseDragged, end)
+            XCTAssertTrue(model.isInteracting)
+            XCTAssertNotEqual(model.node(a.id)?.rect, a.rect)
+            XCTAssertEqual(try saved().nodes.first?.rect, a.rect)
+            key(53)
+            XCTAssertFalse(model.isInteracting)
+            XCTAssertEqual(model.node(a.id)?.rect, a.rect)
+            mouse(.leftMouseUp, end)
+            XCTAssertEqual(try saved().nodes.first?.rect, a.rect)
+            XCTAssertEqual(model.selection, [a.id])
+            XCTAssertFalse(model.undoManager.canUndo)
+        }
+    }
+
+    func testUndoRestoresDeletedCardsAndTheirOrderedSelection() throws {
+        let a = BoardNode(x: 100, y: 100, text: "A"), b = BoardNode(x: 500, y: 100, text: "B")
+        let edge = BoardEdge(from: b.id, to: a.id, label: "Before")
+        try open(BoardDocument(nodes: [a, b], edges: [edge]))
+        model.select([b.id])
+        model.select([b.id, a.id], edges: [edge.id])
+        key(51)
+        XCTAssertTrue(try saved().edges.isEmpty)
+        XCTAssertTrue(model.selection.isEmpty)
+        model.undoManager.undo()
+        XCTAssertEqual(model.selectionOrder, [b.id, a.id])
+        XCTAssertEqual(model.selectedEdges, [edge.id])
+        XCTAssertEqual(try saved().edges, [edge])
+        model.undoManager.redo()
+        XCTAssertTrue(try saved().nodes.isEmpty)
+        XCTAssertTrue(try saved().edges.isEmpty)
+        XCTAssertTrue(model.selection.isEmpty)
+        XCTAssertTrue(model.selectedEdges.isEmpty)
+    }
+
+    func testKeyboardExtendsSelectionConnectsAndResizesWithoutMoving() throws {
+        let a = BoardNode(x: 100, y: 100, text: "A"), b = BoardNode(x: 1800, y: 100, text: "B")
+        try open(BoardDocument(nodes: [a, b]))
+        model.snapToGrid = false
+        key(48)
+        key(48, flags: .option)
+        XCTAssertEqual(model.selectionOrder, [a.id, b.id])
+        XCTAssertTrue(model.camera.visibleRect(viewSize: canvas.bounds.size).contains(b.rect))
+        key(37, "l", flags: .command)
+        let edge = try XCTUnwrap(try saved().edges.first)
+        XCTAssertEqual(edge.from, a.id)
+        XCTAssertEqual(edge.to, b.id)
+        model.select([b.id])
+        key(124, flags: .option)
+        key(125, flags: [.option, .shift])
+        let changed = try XCTUnwrap(try saved().nodes.first { $0.id == b.id })
+        XCTAssertEqual(changed.rect.origin, b.rect.origin)
+        XCTAssertEqual(changed.width, b.width + 10)
+        XCTAssertEqual(changed.height, b.height + 1)
+        XCTAssertEqual(model.selection, [b.id])
+    }
+
+    func testCompetingCardWriteWhileDraggingCannotBeOverwritten() throws {
+        var a = BoardNode(x: 100, y: 100, text: "Before")
+        try open(BoardDocument(nodes: [a]))
+        mouse(.leftMouseDown, CGPoint(x: 150, y: 140))
+        mouse(.leftMouseDragged, CGPoint(x: 260, y: 180))
+        a.text = "Newer edit in second window"
+        try store.applyBoardChange(BoardChange(upsertNodes: [a]), to: model.boardID, source: "other")
+        mouse(.leftMouseUp, CGPoint(x: 260, y: 180))
+        XCTAssertEqual(try saved().nodes.first?.text, a.text)
+        XCTAssertEqual(model.node(a.id)?.text, a.text)
+        XCTAssertFalse(model.undoManager.canUndo)
+    }
+
+    func testBothVersionsOfAConcurrentTextEditAreRecoverable() throws {
+        var a = BoardNode(x: 100, y: 100, text: "Original")
+        try open(BoardDocument(nodes: [a]))
+        canvas.beginEditing(nodeID: a.id)
+        let text = try XCTUnwrap(window.firstResponder as? NSTextView)
+        text.string = "Private gesture 🌿"
+        a.text = "Other writer"
+        try store.applyBoardChange(BoardChange(upsertNodes: [a]), to: model.boardID, source: "other")
+        canvas.endEditing()
+        XCTAssertEqual(try saved().nodes.first?.text, "Other writer")
+        let recovered = try XCTUnwrap(store.items(in: .allNotes).first)
+        XCTAssertEqual(try store.note(recovered.id).blocks.plainText, "Private gesture 🌿")
+        XCTAssertEqual(recovered.notebookID.flatMap { store.notebook($0)?.name }, "Recovered Drafts")
+        XCTAssertTrue(services.flushForTransition())
+        XCTAssertEqual(store.items(in: .allNotes).count, 1)
+        XCTAssertEqual(store.items(in: .boards).count, 1)
+    }
+
+    func testInPlaceCardCheckpointIsRetiredWithCommit() throws {
+        let node = BoardNode(x: 20, y: 30, text: "Original")
+        try open(BoardDocument(nodes: [node]))
+        canvas.beginEditing(nodeID: node.id)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("Ink", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let store = self?.store else { return false }
+                return (try? store.sync { try store.db.scalarInt("SELECT COUNT(*) FROM meta WHERE key GLOB 'draft:*'") }) == 1
+            }
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 4), .completed)
+        XCTAssertEqual(try saved().nodes.first?.text, "Original")
+        XCTAssertTrue(services.flushForTransition())
+        XCTAssertEqual(try saved().nodes.first?.text, "Ink")
+        XCTAssertTrue(try store.recoverDrafts { _ in false }.recovered.isEmpty)
+    }
+
+    func testCommandReturnCommitsInPlaceTextAndReturnsCanvasFocus() throws {
+        let card = BoardNode(x: 120, y: 160, text: "Before")
+        try open(BoardDocument(nodes: [card]))
+        canvas.beginEditing(nodeID: card.id)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.string = "North"
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: window.windowNumber, context: nil,
+                                                   characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        XCTAssertTrue(editor.performKeyEquivalent(with: event))
+        XCTAssertTrue(window.firstResponder === canvas)
+        XCTAssertNil(canvas.editingNodeID)
+        XCTAssertEqual(try saved().nodes.first?.text, "North")
+        XCTAssertEqual(model.selection, [card.id])
+    }
+
+    func testKeyboardAddedCardsDoNotCoverEachOther() throws {
+        try open(BoardDocument())
+        let ids = try (0..<8).map { _ in try XCTUnwrap(model.addNode(.text, edit: false)) }
+        let rects = try ids.map { try XCTUnwrap(model.node($0)?.rect) }
+        for (i, rect) in rects.enumerated() {
+            XCTAssertFalse(rects.prefix(i).contains { $0.intersects(rect) }, "Card \(i + 1) obscures earlier writing")
+        }
+        XCTAssertEqual(Set(try saved().nodes.map(\.id)), Set(ids))
+    }
+
+    func testWriteDenialDuringCardEditBlocksQuitAndRetriesOnce() throws {
+        let a = BoardNode(x: 100, y: 100, text: "Before")
+        try open(BoardDocument(nodes: [a]))
+        try store.db.exec("""
+            CREATE TRIGGER reject_board BEFORE UPDATE ON nodes BEGIN SELECT RAISE(ABORT,'denied'); END;
+            CREATE TRIGGER reject_draft BEFORE INSERT ON meta WHEN new.key GLOB 'draft:*' BEGIN SELECT RAISE(ABORT,'denied'); END;
+            """)
+        canvas.beginEditing(nodeID: a.id)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.string = "Writing after a denied save"
+        XCTAssertFalse(services.flushForTransition())
+        XCTAssertEqual(try saved().nodes.first?.text, a.text)
+        XCTAssertTrue(store.items(in: .allNotes).isEmpty)
+        XCTAssertEqual(services.banner?.actionTitle, "Retry")
+        try store.db.exec("DROP TRIGGER reject_board; DROP TRIGGER reject_draft")
+        XCTAssertTrue(services.flushForTransition())
+        XCTAssertTrue(services.flushForTransition())
+        let copies = try store.items(in: .allNotes).map { try store.note($0.id).blocks.plainText }
+        XCTAssertEqual(copies, ["Writing after a denied save"])
+    }
+
+    func testLargeCardAndConnectionTextDoNotSilentlyTruncate() throws {
+        let a = BoardNode(x: 0, y: 0, text: "Original"), b = BoardNode(x: 360, y: 10, text: "Next")
+        let edge = BoardEdge(from: a.id, to: b.id, label: "Before")
+        try open(BoardDocument(nodes: [a,b], edges: [edge]))
+        let tooLong = String(repeating: "星", count: Limits.maxNodeTextLength + 1)
+        let label = String(repeating: "A", count: Limits.maxEdgeLabelLength + 1)
+        model.commitEdit(nodeID: a.id, text: tooLong)
+        model.commitEdgeLabel(edgeID: edge.id, label: label)
+        XCTAssertEqual(try saved().nodes.first { $0.id == a.id }?.text.count, a.text.count)
+        XCTAssertEqual(try saved().edges.first?.label.count, edge.label.count)
+        let copies = try store.items(in: .allNotes).map { try store.note($0.id).blocks.plainText }
+        XCTAssertTrue(copies.contains(tooLong))
+        XCTAssertTrue(copies.contains(label))
+    }
+
+    func testReferenceReflectsRenameTrashAndRestoreInOutlineAndAccessibility() throws {
+        let target = try store.createNote(in: nil, title: "Old name")
+        try open(BoardDocument())
+        XCTAssertTrue(model.addNoteReference(target.id, at: CGPoint(x: 300, y: 250)))
+        let card = try XCTUnwrap(model.document.nodes.first)
+        func expectTitle(_ title: String) {
+            let updated = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let model = self?.model else { return false }
+                    return model.outlineRows.first?.title == title && model.accessibilityLabel(for: card).contains(title)
+                }
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 4), .completed, title)
+        }
+        expectTitle("Old name")
+        try store.renameItem(target.id, to: "New name")
+        expectTitle("New name")
+        try store.changeItems([target.id], action: .trash)
+        expectTitle("Note unavailable")
+        try store.changeItems([target.id], action: .restore)
+        expectTitle("New name")
+        XCTAssertEqual(try saved().nodes.first?.targetItemID, target.id)
+    }
+
+    func testEveryTemplateSurvivesEditingConnectionsAndReopen() throws {
+        let expected: [BoardTemplate: (Int, Int)] = [.blank: (0, 0), .mindMap: (6, 5), .projectPlan: (8, 2),
+                                                      .moodBoard: (6, 0), .freeform: (3, 1)]
+        XCTAssertEqual(Set(expected.keys), Set(BoardTemplate.allCases))
+        for template in BoardTemplate.allCases {
+            let fixture = template.document()
+            XCTAssertEqual(fixture.nodes.count, expected[template]?.0, template.label)
+            XCTAssertEqual(fixture.edges.count, expected[template]?.1, template.label)
+            try open(fixture)
+            let first = try XCTUnwrap(model.addNode(.text, at: CGPoint(x: 900, y: 500), centered: false, edit: false))
+            let second = try XCTUnwrap(model.addNode(.sticky, at: CGPoint(x: 1300, y: 600), centered: false, edit: false))
+            model.commitEdit(nodeID: first, text: template.label + " ✎")
+            model.select([first])
+            model.select([first, second])
+            model.run(.connectSelected)
+            model.nudge(dx: 53, dy: -31)
+            model.run(.zoomToFit)
+            model.run(.zoomIn)
+            model.flush()
+            let other = try Store(root: root)
+            let reopened = try other.board(model.boardID).document
+            XCTAssertEqual(reopened.nodes.count, fixture.nodes.count + 2)
+            XCTAssertEqual(Set(reopened.nodes.filter { $0.id != first && $0.id != second }), Set(fixture.nodes))
+            XCTAssertEqual(reopened.nodes.first { $0.id == first }?.rect.origin, CGPoint(x: 953, y: 469))
+            XCTAssertEqual(reopened.nodes.first { $0.id == first }?.text, template.label + " ✎")
+            XCTAssertEqual(reopened.nodes.first { $0.id == second }?.rect.origin, CGPoint(x: 1353, y: 569))
+            XCTAssertEqual(Set(reopened.edges.filter { $0.from != first }), Set(fixture.edges))
+            XCTAssertEqual(reopened.edges.filter { $0.from == first && $0.to == second }.count, 1)
+            XCTAssertEqual(reopened.viewport, model.camera.viewport)
+        }
+    }
 
     func testClickDragMovesSelectionAsOneUndoStep() throws {
         let a = BoardNode(x: 100, y: 100, text: "A"), b = BoardNode(x: 500, y: 100, text: "B")
@@ -676,6 +1078,12 @@ final class BoardCanvasInteractionTests: XCTestCase {
         XCTAssertEqual(children.count, 1)
         XCTAssertTrue(children[0].accessibilityLabel()?.contains("Alpha") == true)
         XCTAssertTrue(canvas.accessibilityLabel()?.contains("2 cards") == true)
+        let next = try XCTUnwrap(canvas.accessibilityChildren()?.first as? NSAccessibilityElement)
+        XCTAssertTrue(children[0] === next, "Assistive clients must be able to query an existing card again.")
+        XCTAssertTrue(next.accessibilityPerformPress())
+        XCTAssertEqual(model.selection, [a.id])
+        XCTAssertTrue(next.isAccessibilitySelected())
+        XCTAssertFalse(next.accessibilityFrame().isEmpty)
     }
 
     /// Renders the live canvas (grid, selection, handles) for visual inspection when BOARD_EXPORT_DIR is set.

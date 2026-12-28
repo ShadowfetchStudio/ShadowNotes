@@ -73,17 +73,39 @@ enum Schema {
         "INSERT OR REPLACE INTO meta(key, value) VALUES('needs_search_rowid_rebuild', '1');",
     ]
 
-    static func migrate(_ db: Database) throws {
+    // Check the committed version (including any WAL frames) before workspace
+    // preparation changes permissions or the writer selects a journal mode.
+    static func preflight(_ database: URL) throws {
+        guard FileManager.default.fileExists(atPath: database.path) else { return }
+        let reader = try Database(path: database.path, readOnly: true)
+        defer { reader.close() }
+        _ = try supportedVersion(reader)
+    }
+
+    private static func supportedVersion(_ db: Database) throws -> Int {
         let current = try db.scalarInt("PRAGMA user_version")
+        guard current >= 0 else {
+            throw StorageError("database_corrupt", "The notebook database version is invalid. Restore a verified backup.")
+        }
         guard current <= migrations.count else {
             throw StorageError("database_too_new", "This notebook was created by a newer version of ShadowNotes. Update the app to open it; nothing was changed.")
         }
-        for version in current..<migrations.count {
-            try db.transaction {
+        return current
+    }
+
+    static func migrate(_ db: Database) throws {
+        // Acquire the writer lock before reading the version. A simultaneous
+        // open cannot act on an outdated version halfway through an upgrade.
+        try db.transaction {
+            let current = try supportedVersion(db)
+            for version in current..<migrations.count {
                 try db.exec(migrations[version])
                 try db.exec("PRAGMA user_version = \(version + 1)")
             }
+            try db.run("""
+                INSERT INTO meta(key, value) VALUES('schema', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE meta.value != excluded.value
+                """, [String(shadowNotesSchemaVersion)])
         }
-        try db.run("INSERT INTO meta(key, value) VALUES('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [String(shadowNotesSchemaVersion)])
     }
 }

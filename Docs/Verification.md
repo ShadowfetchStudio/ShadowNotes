@@ -1,3 +1,5 @@
+> For the current native notebook investigation see [Native review](NativeReview.md) and [acceptance checks](ManualChecks.md). Earlier results below belong to their original builds.
+
 # Local verification · 24 December 2026
 
 Release blocked. macOS 27.3 (26C62), Apple M6, 24 GB, Xcode 27.1, Swift 6.4 compiler in Swift 5 mode, macOS 14 deployment target. Recovered commit 281ca56. Local work only. No publication or client configuration changes.

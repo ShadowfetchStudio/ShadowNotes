@@ -7,8 +7,12 @@ import ShadowNotesMedia
 /// Agent Inbox: every suggestion from a connected agent waits here until the user decides.
 public struct AgentInboxView: View {
     @EnvironmentObject private var services: AppServices
+    @State private var notebooks: [Notebook] = []
     @State private var proposals: [Proposal] = []
     @State private var selection: UUID?
+    @State private var visibleLimit = 100
+    @State private var hasMore = false
+    @State private var loaded = false
 
     public init() {}
 
@@ -19,13 +23,13 @@ public struct AgentInboxView: View {
         Group {
             if proposals.isEmpty {
                 EmptyStateView(symbol: "tray", title: "No suggestions",
-                               message: "When an agent you’ve connected suggests a note, an edit or board ideas, it waits here for you to review. Nothing is saved until you accept it.")
+                               message: "Suggestions from connected agents appear here. Your notes and boards stay unchanged until you accept a suggestion.")
             } else {
                 HSplitView {
-                    list.frame(minWidth: 240, idealWidth: 280, maxWidth: 360)
+                    list.frame(minWidth: 230, idealWidth: 260, maxWidth: 300)
                     Group {
                         if let p = proposals.first(where: { $0.id == selection }) {
-                            ProposalDetailView(proposal: p).id("\(p.id)-\(p.status.rawValue)")
+                            ProposalDetailView(proposal: p, notebooks: notebooks).id("\(p.id)-\(p.status.rawValue)")
                         } else {
                             EmptyStateView(symbol: "sparkles", title: "Choose a suggestion", message: "Select one on the left to see exactly what would change.")
                         }
@@ -35,58 +39,82 @@ public struct AgentInboxView: View {
             }
         }
         .background(Theme.paper)
-        .overlay(alignment: .top) { BannerView().padding(.top, 8) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { BannerView() }
         .onAppear { reload() }
         .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { note in
-            if let change = note.userInfo?["change"] as? StoreChange, change.scopes.contains(.proposals) { reload() }
+            if let change = note.userInfo?["change"] as? StoreChange, !change.scopes.isDisjoint(with: [.proposals, .notebooks]) { reload() }
         }
     }
 
     private var list: some View {
         List(selection: $selection) {
             if !pending.isEmpty {
-                Section("Waiting for you") { ForEach(pending) { row($0).tag($0.id) } }
+                Section {
+                    ForEach(pending) { row($0).tag($0.id) }
+                } header: {
+                    Text("Waiting for you").foregroundStyle(Theme.secondaryInk)
+                }
             }
             if !history.isEmpty {
-                Section("History") { ForEach(history) { row($0).tag($0.id) } }
+                Section {
+                    ForEach(history) { row($0).tag($0.id) }
+                } header: {
+                    Text("History").foregroundStyle(Theme.secondaryInk)
+                }
+            }
+            if hasMore {
+                Button("Show More Suggestions") {
+                    visibleLimit += 100
+                    reload()
+                }
+                .buttonStyle(.link)
             }
         }
-        .listStyle(.sidebar)
+        .listStyle(.inset)
+        .accessibilityLabel("Agent suggestions")
         .scrollContentBackground(.hidden)
         .background(Theme.list)
     }
 
     private func row(_ p: Proposal) -> some View {
         let style = ProposalStyle.status(p.status)
+        let target = ProposalStyle.target(p, store: services.store, notebooks: notebooks)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 5) {
-                Image(systemName: ProposalStyle.symbol(p.kind)).foregroundStyle(Theme.accent).accessibilityHidden(true)
-                Text(p.kind.label).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.ink)
-                Spacer()
-                Text(p.createdAt.formatted(.relative(presentation: .named))).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
+                Image(systemName: ProposalStyle.symbol(p.kind)).accessibilityHidden(true)
+                Text(p.kind.label).font(.callout.weight(.medium))
+                Spacer(minLength: 0)
+                Text(p.createdAt.formatted(.relative(presentation: .named))).font(.caption)
             }
-            Text(ProposalStyle.target(p, store: services.store)).font(.system(size: 12)).foregroundStyle(Theme.secondaryInk).lineLimit(1)
+            Text(target).lineLimit(2)
             HStack(spacing: 4) {
                 Text("From \(p.clientName)").lineLimit(1)
-                Text("·")
-                Image(systemName: style.symbol).imageScale(.small)
-                Text(p.status.label)
+                if p.status != .pending {
+                    Spacer(minLength: 0)
+                    Label(p.status.label, systemImage: style.symbol).fixedSize()
+                }
             }
-            .font(.system(size: 11)).foregroundStyle(style.tint)
+            .font(.caption)
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 5)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(p.kind.label), \(ProposalStyle.target(p, store: services.store)), from \(p.clientName), \(p.status.label)")
+        .accessibilityLabel("\(p.kind.label), \(target), from \(p.clientName), \(p.status.label)")
     }
 
     private func reload() {
-        let all = services.store.proposals()
-        proposals = all.sorted { a, b in
-            let pa = a.status == .pending || a.status == .conflict, pb = b.status == .pending || b.status == .conflict
-            if pa != pb { return pa }
-            return a.createdAt > b.createdAt
+        do {
+            let rows = try services.store.proposalsForReview(limit: visibleLimit + 1)
+            notebooks = services.store.notebooks()
+            hasMore = rows.count > visibleLimit
+            proposals = Array(rows.prefix(visibleLimit))
+            // A second Return must never accept an unseen neighbour after
+            // history removal, a new arrival or a change of status.
+            if !loaded { selection = proposals.first?.id }
+            else if !proposals.contains(where: { $0.id == selection }) { selection = nil }
+            loaded = true
+        } catch {
+            services.report(error)
         }
-        if selection == nil || !proposals.contains(where: { $0.id == selection }) { selection = proposals.first?.id }
     }
 }
 
@@ -108,6 +136,11 @@ public struct AgentInboxButton: View {
 }
 
 enum ProposalStyle {
+    static func availableEdges(_ edges: [BoardEdge], existing: Set<UUID>, selected: Set<UUID>) -> Set<UUID> {
+        let cards = existing.union(selected)
+        return Set(edges.lazy.filter { $0.from != $0.to && cards.contains($0.from) && cards.contains($0.to) }.map(\.id))
+    }
+
     static func symbol(_ kind: ProposalKind) -> String {
         switch kind {
         case .newNote: return "doc.badge.plus"
@@ -128,15 +161,17 @@ enum ProposalStyle {
         }
     }
 
-    static func target(_ p: Proposal, store: Store) -> String {
-        switch p.kind {
-        case .newNote:
-            let place = p.targetNotebookID.flatMap { store.notebook($0)?.name } ?? "Inbox"
-            return "“\(p.summaryLine)” → \(place)"
-        case .editNote, .boardChanges, .attachment:
-            let title = p.targetItemID.flatMap { store.item($0)?.displayTitle }
-            return "\(p.summaryLine) for \(title.map { "“\($0)”" } ?? "an item that no longer exists")"
+    static func destination(_ p: Proposal, store: Store, notebooks: [Notebook]? = nil) -> String {
+        guard let id = p.targetNotebookID else { return "Inbox" }
+        return Notebook.displayPath(id, in: notebooks ?? store.notebooks())
+    }
+
+    static func target(_ p: Proposal, store: Store, notebooks: [Notebook]? = nil) -> String {
+        if p.kind == .newNote || (p.kind == .attachment && p.targetItemID == nil) {
+            return "\(p.summaryLine) → \(destination(p, store: store, notebooks: notebooks))"
         }
+        let title = p.targetItemID.flatMap { store.item($0)?.displayTitle }
+        return "\(p.summaryLine) for \(title.map { "“\($0)”" } ?? "an item that no longer exists")"
     }
 }
 
@@ -145,6 +180,7 @@ enum ProposalStyle {
 private struct ProposalDetailView: View {
     @EnvironmentObject private var services: AppServices
     let proposal: Proposal
+    let notebooks: [Notebook]
 
     @State private var patchSelection: Set<Int> = []
     @State private var nodeSelection: Set<UUID> = []
@@ -169,10 +205,14 @@ private struct ProposalDetailView: View {
         default: return 1
         }
     }
+    private var availableEdgeIDs: Set<UUID> {
+        ProposalStyle.availableEdges(edges, existing: Set(boardNodeTitles.keys), selected: nodeSelection)
+    }
+
     private var selectedParts: Int {
         switch proposal.kind {
         case .editNote: return patchSelection.count
-        case .boardChanges: return nodeSelection.count + edgeSelection.count
+        case .boardChanges: return nodeSelection.count + edgeSelection.intersection(availableEdgeIDs).count
         default: return 1
         }
     }
@@ -196,15 +236,17 @@ private struct ProposalDetailView: View {
                         }
                     }
                     content
-                    if let error {
-                        Label(error, systemImage: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Theme.danger)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
             }
             Divider().overlay(Theme.separator)
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 20).padding(.top, 10)
+            }
             actions
         }
         .onAppear { prepare() }
@@ -224,7 +266,12 @@ private struct ProposalDetailView: View {
             }
             Text("From \(proposal.clientName) · \(proposal.createdAt.formatted(date: .abbreviated, time: .shortened))")
                 .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk)
-            Text(ProposalStyle.target(proposal, store: services.store)).font(.system(size: 12)).foregroundStyle(Theme.secondaryInk)
+            if proposal.kind == .newNote || (proposal.kind == .attachment && proposal.targetItemID == nil) {
+                Label(ProposalStyle.destination(proposal, store: services.store, notebooks: notebooks), systemImage: "folder")
+                    .font(.callout).foregroundStyle(Theme.secondaryInk)
+            } else {
+                Text(ProposalStyle.target(proposal, store: services.store)).font(.callout).foregroundStyle(Theme.secondaryInk)
+            }
         }
         .padding(.horizontal, 20).padding(.vertical, 14)
     }
@@ -232,10 +279,18 @@ private struct ProposalDetailView: View {
     private var statusMessage: String? {
         switch proposal.status {
         case .conflict:
-            return (proposal.statusDetail ?? "The note changed after the agent read it.") + " Your note was not touched. You can keep the agent’s version as a separate note, or reject it."
+            let detail = proposal.statusDetail ?? "This suggestion couldn’t be applied."
+            if canSaveAsNew {
+                return detail + " Saving a copy includes all suggested changes, even those you unchecked. The original stays unchanged."
+            }
+            return detail
         case .pending: return nil
         default: return proposal.statusDetail
         }
+    }
+
+    private var canSaveAsNew: Bool {
+        proposal.kind == .editNote && proposal.targetItemID.flatMap { services.store.item($0) } != nil
     }
 
     // MARK: Content per kind
@@ -318,11 +373,13 @@ private struct ProposalDetailView: View {
         }
         if !edges.isEmpty {
             Text("Connections").sectionLabelStyle()
+            let available = availableEdgeIDs
             ForEach(edges) { edge in
-                checkRow(isOn: Binding(get: { edgeSelection.contains(edge.id) },
+                checkRow(isOn: Binding(get: { available.contains(edge.id) && edgeSelection.contains(edge.id) },
                                        set: { on in if on { edgeSelection.insert(edge.id) } else { edgeSelection.remove(edge.id) } }),
                          symbol: edge.directed ? "arrow.right" : "line.diagonal",
                          text: "\(nodeName(edge.from)) \(edge.directed ? "→" : "—") \(nodeName(edge.to))\(edge.label.isEmpty ? "" : "  (\(edge.label))")")
+                .disabled(isPending && !available.contains(edge.id))
             }
             if isPending { Text("A connection is added only if both of its cards exist.").font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk) }
         }
@@ -369,8 +426,12 @@ private struct ProposalDetailView: View {
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.card))
         .overlay(RoundedRectangle(cornerRadius: Theme.cornerRadius).stroke(Theme.separator))
-        Text("Accepting adds this file to the end of the note. ShadowNotes never opens or runs files an agent sends.")
-            .font(.system(size: 11.5)).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
+        if isPending {
+            Text(proposal.targetItemID == nil
+                 ? "Accepting creates a new note containing this file. ShadowNotes won’t open or run the file."
+                 : "Accepting adds this file to the end of the note. ShadowNotes won’t open or run the file.")
+                .font(.callout).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     // MARK: Actions
@@ -389,23 +450,22 @@ private struct ProposalDetailView: View {
                         Button("Edit Before Accepting") { beginEditing() }
                         Button("Accept") { accept(all: true) }.keyboardShortcut(.defaultAction)
                     }
-                } else if totalParts > 1 {
-                    Button("Accept Selected (\(selectedParts))") { accept(all: false) }
-                        .disabled(selectedParts == 0 || selectedParts == totalParts)
-                    Button("Accept All") { accept(all: true) }.keyboardShortcut(.defaultAction)
                 } else {
-                    Button("Accept") { accept(all: true) }.keyboardShortcut(.defaultAction)
+                    ProposalApprovalButtons(selected: selectedParts, total: totalParts, accept: accept)
                 }
             case .conflict:
                 Button("Reject…", role: .destructive) { confirmReject = true }
                 Spacer()
-                if proposal.kind == .editNote { Button("Save as New Note") { saveAsNew() }.keyboardShortcut(.defaultAction) }
+                // A repeated Return after a partial approval must not create a full copy.
+                if canSaveAsNew { Button("Save All as New Note") { saveAsNew() } }
             case .accepted, .partiallyAccepted:
                 Button("Undo") { undo() }.help("Take back what accepting this suggestion added or changed")
                 Spacer()
                 if let id = openTarget { Button("Open") { services.openItem(id) }.keyboardShortcut(.defaultAction) }
             case .rejected, .undone:
-                Button("Remove from History") { services.store.deleteProposal(proposal.id) }
+                Button("Remove from History") {
+                    if !services.store.deleteProposal(proposal.id) { error = "Couldn’t remove this suggestion. Check its status and try again." }
+                }
                 Spacer()
             }
         }
@@ -423,7 +483,7 @@ private struct ProposalDetailView: View {
         nodeSelection = Set(nodes.map(\.id))
         edgeSelection = Set(edges.map(\.id))
         if proposal.kind == .editNote, let target = proposal.targetItemID {
-            NotificationCenter.default.post(name: .flushEditors, object: nil)
+            guard services.flushForTransition() else { return }
             currentBlocks = (try? services.store.note(target).blocks) ?? []
         } else if proposal.kind == .boardChanges, let target = proposal.targetItemID {
             let doc = (try? services.store.board(target).document) ?? BoardDocument()
@@ -454,12 +514,12 @@ private struct ProposalDetailView: View {
     }
 
     private func accept(all: Bool) {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
+        guard services.flushForTransition() else { return }
         var selection = ProposalSelection()
         if !all {
             switch proposal.kind {
             case .editNote: selection.patchIndices = patchSelection
-            case .boardChanges: selection.nodeIDs = nodeSelection; selection.edgeIDs = edgeSelection
+            case .boardChanges: selection.nodeIDs = nodeSelection; selection.edgeIDs = edgeSelection.intersection(availableEdgeIDs)
             default: break
             }
         }
@@ -478,13 +538,37 @@ private struct ProposalDetailView: View {
     }
 
     private func saveAsNew() {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
+        guard services.flushForTransition() else { return }
         do { finish(try services.store.acceptConflictAsNewNote(proposal.id)) } catch { self.error = describe(error) }
     }
 
     private func undo() {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
+        guard services.flushForTransition() else { return }
         do { try services.store.undoProposal(proposal.id); error = nil; services.notice("Undone.") } catch { self.error = describe(error) }
+    }
+}
+
+/// Return must never approve a change the writer unchecked.
+struct ProposalApprovalButtons: View {
+    let selected: Int
+    let total: Int
+    let accept: (Bool) -> Void
+
+    var body: some View {
+        if total <= 1 {
+            Button("Accept") { accept(true) }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selected == 0)
+        } else if selected == total {
+            Button("Accept All") { accept(true) }.keyboardShortcut(.defaultAction)
+        } else {
+            if selected > 0 {
+                Button("Accept All") { accept(true) }
+            }
+            Button("Accept Selected (\(selected))") { accept(false) }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selected == 0)
+        }
     }
 }
 

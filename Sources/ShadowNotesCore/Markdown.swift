@@ -2,6 +2,24 @@ import Foundation
 
 /// Markdown import and export for notes. Deliberately small: the subset ShadowNotes can represent.
 public enum Markdown {
+    /// Nested bullets and tasks interrupt only their own level. The outer
+    /// numbered list continues when the writer returns to that indentation.
+    public struct ListNumbering {
+        private var counters: [Int: Int] = [:]
+        public init() {}
+
+        public mutating func next(_ block: ContentBlock) -> Int {
+            guard [.numbered, .bullet, .task].contains(block.kind) else {
+                if !counters.isEmpty { counters.removeAll(keepingCapacity: true) }
+                return 0
+            }
+            let level = max(0, min(16, block.indent))
+            counters = counters.filter { $0.key <= level }
+            guard block.kind == .numbered else { counters[level] = nil; return 0 }
+            counters[level, default: 0] += 1
+            return counters[level] ?? 1
+        }
+    }
 
     // MARK: Export
 
@@ -10,14 +28,14 @@ public enum Markdown {
                               itemTitle: (UUID) -> String? = { _ in nil }) -> String {
         var lines: [String] = []
         if !title.isEmpty { lines.append("# " + escape(title)); lines.append("") }
-        var numberedCounters: [Int: Int] = [:]
+        var numbering = ListNumbering()
         var previousKind: BlockKind?
         for b in blocks {
-            if b.kind != .numbered { numberedCounters.removeAll() }
+            let number = numbering.next(b)
             let isList = b.kind == .bullet || b.kind == .numbered || b.kind == .task
             let previousIsList = previousKind == .bullet || previousKind == .numbered || previousKind == .task
             if previousKind != nil, !(isList && previousIsList), !(b.kind == .quote && previousKind == .quote), lines.last != "" { lines.append("") }
-            let pad = String(repeating: "    ", count: b.indent)
+            let pad = String(repeating: "    ", count: max(0, min(16, b.indent)))
             let text = inline(b.runs, itemTitle: itemTitle)
             switch b.kind {
             case .paragraph: lines.append(text)
@@ -25,16 +43,12 @@ public enum Markdown {
             case .heading2: lines.append("## " + text)
             case .heading3: lines.append("### " + text)
             case .bullet: lines.append(pad + "- " + text)
-            case .numbered:
-                let n = (numberedCounters[b.indent] ?? 0) + 1
-                numberedCounters[b.indent] = n
-                numberedCounters = numberedCounters.filter { $0.key <= b.indent }
-                lines.append(pad + "\(n). " + text)
+            case .numbered: lines.append(pad + "\(number). " + text)
             case .task: lines.append(pad + "- [\(b.checked ? "x" : " ")] " + text)
             case .quote: lines.append("> " + text)
             case .divider: lines.append("---")
             case .code:
-                let fence = b.code.contains("```") ? "````" : "```"
+                let fence = delimiter(around: b.code, minimum: 3)
                 lines.append(fence + b.language)
                 lines.append(b.code)
                 lines.append(fence)
@@ -53,7 +67,7 @@ public enum Markdown {
                 let label = b.caption.isEmpty ? ((path as NSString).lastPathComponent.isEmpty ? b.kind.rawValue : (path as NSString).lastPathComponent) : b.caption
                 lines.append("[\(escape(label))](\(encodePath(path)))")
             case .link:
-                lines.append("[\(escape(b.linkTitle.isEmpty ? b.url : b.linkTitle))](\(b.url))")
+                lines.append("[\(escape(b.linkTitle.isEmpty ? b.url : b.linkTitle))](\(linkDestination(b.url)))")
                 if !b.linkSummary.isEmpty { lines.append("> " + escape(b.linkSummary)) }
             }
             previousKind = b.kind
@@ -64,14 +78,14 @@ public enum Markdown {
 
     public static func plainText(title: String, blocks: [ContentBlock]) -> String {
         var out: [String] = title.isEmpty ? [] : [title, ""]
-        var counter = 0
+        var numbering = ListNumbering()
         for b in blocks {
-            if b.kind != .numbered { counter = 0 }
-            let pad = String(repeating: "  ", count: b.indent)
+            let number = numbering.next(b)
+            let pad = String(repeating: "  ", count: max(0, min(16, b.indent)))
             let text = b.plainText.replacingOccurrences(of: "\u{2028}", with: "\n")
             switch b.kind {
             case .bullet: out.append(pad + "• " + text)
-            case .numbered: counter += 1; out.append(pad + "\(counter). " + text)
+            case .numbered: out.append(pad + "\(number). " + text)
             case .task: out.append(pad + (b.checked ? "[x] " : "[ ] ") + text)
             case .divider: out.append("----------")
             case .image, .video, .audio, .pdf, .file: out.append("[\(b.kind.rawValue)\(text.isEmpty ? "" : ": " + text)]")
@@ -82,7 +96,21 @@ public enum Markdown {
     }
 
     private static func encodePath(_ path: String) -> String {
-        path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+        path.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "()"))) ?? path
+    }
+
+    private static func linkDestination(_ url: String) -> String {
+        url.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")
+            .replacingOccurrences(of: " ", with: "%20")
+    }
+
+    private static func delimiter(around text: String, minimum: Int) -> String {
+        var longest = 0, current = 0
+        for c in text {
+            current = c == "`" ? current + 1 : 0
+            longest = max(longest, current)
+        }
+        return String(repeating: "`", count: max(minimum, longest + 1))
     }
 
     private static func escape(_ s: String) -> String {
@@ -99,7 +127,10 @@ public enum Markdown {
         for r in runs {
             var t: String
             if r.code {
-                t = "`" + r.text.replacingOccurrences(of: "`", with: "'") + "`"
+                let fence = delimiter(around: r.text, minimum: 1)
+                let spaces = r.text.hasPrefix(" ") && r.text.hasSuffix(" ") && r.text.contains { $0 != " " }
+                let pad = spaces || r.text.hasPrefix("`") || r.text.hasSuffix("`") ? " " : ""
+                t = fence + pad + r.text + pad + fence
             } else {
                 // Emphasis markers must hug the text, so move surrounding whitespace outside.
                 let lead = String(r.text.prefix { $0 == " " })
@@ -116,8 +147,7 @@ public enum Markdown {
                 t = lead + t + trail
             }
             if let link = r.link {
-                let escapedLink = link.replacingOccurrences(of: "(", with: "%28").replacingOccurrences(of: ")", with: "%29")
-                t = "[" + t + "](" + escapedLink + ")"
+                t = "[" + t + "](" + linkDestination(link) + ")"
             }
             out += t
         }
@@ -142,7 +172,12 @@ public enum Markdown {
 
         func flushParagraph() {
             guard !paragraph.isEmpty else { return }
-            let joined = paragraph.joined(separator: " ")
+            var joined = ""
+            for (index, part) in paragraph.enumerated() {
+                if index != 0 && !joined.hasSuffix("\u{2028}") { joined += " " }
+                joined += part
+            }
+            if joined.hasSuffix("\u{2028}") { joined.removeLast() }
             blocks.append(ContentBlock(kind: .paragraph, runs: parseInline(joined)))
             paragraph = []
         }
@@ -153,7 +188,7 @@ public enum Markdown {
             let indentSpaces = raw.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
             let indent = min(indentSpaces / 2 > 0 ? max(1, indentSpaces / 4 + (indentSpaces % 4 >= 2 ? 1 : 0)) : 0, 6)
 
-            if trimmed.hasPrefix("```") {
+            if trimmed.hasPrefix("```"), !trimmed.drop(while: { $0 == "`" }).contains("`") {
                 flushParagraph()
                 let fence = String(trimmed.prefix { $0 == "`" })
                 let language = String(trimmed.dropFirst(fence.count)).trimmingCharacters(in: .whitespaces)
@@ -212,7 +247,7 @@ public enum Markdown {
                 blocks.append(ContentBlock(kind: item.kind, runs: parseInline(item.text), checked: item.checked, indent: indent))
                 i += 1; continue
             }
-            paragraph.append(trimmed)
+            paragraph.append(trimmed + (raw.hasSuffix("  ") ? "\u{2028}" : ""))
             i += 1
         }
         flushParagraph()
@@ -290,12 +325,20 @@ public enum Markdown {
 
         // Precompute the last index of each delimiter in a single O(N) pass so unclosed delimiters never cause O(N^2) rescans.
         var lastDoubleStar = -1, lastDoubleUnder = -1, lastStrike = -1, lastHighlight = -1
-        var lastStar = -1, lastUnder = -1, lastBacktick = -1, lastCloseU = -1, lastCloseParen = -1
+        var lastStar = -1, lastUnder = -1, lastCloseU = -1, lastCloseParen = -1
+        var latestFence: [Int: Int] = [:], matchingFence: [Int: Int] = [:]
         var scan = 0
         while scan < n {
             let c = chars[scan]
             if c == "\\", scan + 1 < n { scan += 2; continue }
-            if c == "`" { lastBacktick = scan }
+            if c == "`" {
+                let start = scan
+                while scan < n, chars[scan] == "`" { scan += 1 }
+                let length = scan - start
+                if let previous = latestFence[length] { matchingFence[previous] = start }
+                latestFence[length] = start
+                continue
+            }
             else if c == ")" { lastCloseParen = scan }
             else if c == "*" {
                 lastStar = scan
@@ -322,13 +365,22 @@ public enum Markdown {
         while i < n {
             let ch = chars[i]
             if ch == "\\", i + 1 < n { buffer.append(chars[i + 1]); i += 2; continue }
-            if ch == "`", lastBacktick > i {
-                if let end = chars[(i + 1)...].firstIndex(of: "`") {
+            if ch == "`" {
+                let start = i
+                while i < n, chars[i] == "`" { i += 1 }
+                if let end = matchingFence[start] {
                     flush()
-                    var r = style; r.code = true; r.text = String(chars[(i + 1)..<end])
+                    var content = chars[i..<end]
+                    if content.first == " ", content.last == " ", content.contains(where: { $0 != " " }) {
+                        content = content.dropFirst().dropLast()
+                    }
+                    var r = style; r.code = true; r.text = String(content)
                     if !r.text.isEmpty { runs.append(r) }
-                    i = end + 1; continue
+                    i = end + (i - start)
+                } else {
+                    buffer.append(contentsOf: chars[start..<i])
                 }
+                continue
             }
             if allowLinks, ch == "[", lastCloseParen > i, i > unclosedBracketFailPos {
                 // [label](url) — links cannot nest per CommonMark, preventing stack overflow on `[[[...](a)...](a)`.

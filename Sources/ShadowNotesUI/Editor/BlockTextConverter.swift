@@ -265,13 +265,18 @@ public enum BlockTextConverter {
                 if run[.attachment] != nil { return }
                 let code = run[.snCode] as? Bool ?? false
                 let link = run[.snLink] as? String
+                let highlight = run[.snHighlight] as? Bool ?? false
+                let ink: NSColor
+                if highlight { ink = link == nil ? Theme.NS.ink : Theme.NS.highlightedLink }
+                else if link != nil { ink = Theme.NS.accent }
+                else if dimmed { ink = Theme.NS.tertiaryInk }
+                else { ink = kind == .quote ? Theme.NS.secondaryInk : Theme.NS.ink }
                 var display: [NSAttributedString.Key: Any] = [
                     .font: font(kind: kind, bold: run[.snBold] as? Bool ?? false, italic: run[.snItalic] as? Bool ?? false, code: code, scale: scale),
-                    .foregroundColor: link != nil ? Theme.NS.accent : (dimmed ? Theme.NS.tertiaryInk : (kind == .quote ? Theme.NS.secondaryInk : Theme.NS.ink)),
+                    .foregroundColor: ink,
                 ]
                 let underline = (run[.snUnderline] as? Bool ?? false) || link != nil
                 let strike = (run[.snStrike] as? Bool ?? false) || dimmed
-                let highlight = run[.snHighlight] as? Bool ?? false
                 storage.addAttributes(display, range: r)
                 display.removeAll()
                 if underline { storage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: r) } else { storage.removeAttribute(.underlineStyle, range: r) }

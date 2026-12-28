@@ -125,6 +125,8 @@ final class NoteLayoutManager: NSLayoutManager {
 /// The note editor's text view: native text editing with block semantics layered on top.
 public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutManagerDelegate {
     public weak var host: NoteTextViewHost?
+    private var editGeneration: UInt64 = 0
+    private var afterComposition: [() -> Void] = []
     public var scale: CGFloat = 1 { didSet { if scale != oldValue { restyleEverything() } } }
     /// When true, expands the note column to fill wide windows for 4K video, graphics, and tables.
     public var isExpandedWidth: Bool = false {
@@ -147,6 +149,41 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     private var overlays: [UUID: NSView] = [:]
     private var overlayLayoutScheduled = false
     private var scrollObserver: NSObjectProtocol?
+    // NSTextView otherwise inherits its window's manager. Replacing the
+    // document in a split view would leave undo targeting the previous note.
+    private let noteUndoManager: UndoManager = {
+        let manager = UndoManager()
+        manager.levelsOfUndo = 100
+        return manager
+    }()
+    public override var undoManager: UndoManager? { noteUndoManager }
+
+    // AppKit can route the standard menu selectors to NSWindow even when
+    // the text system registered the edit in our document-local manager.
+    @objc func undo(_ sender: Any?) {
+        guard isEditable, !hasMarkedText(), noteUndoManager.canUndo else { return }
+        breakUndoCoalescing()
+        noteUndoManager.undo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        guard isEditable, !hasMarkedText(), noteUndoManager.canRedo else { return }
+        breakUndoCoalescing()
+        noteUndoManager.redo()
+    }
+
+    public override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(undo(_:)):
+            item.title = noteUndoManager.undoMenuItemTitle
+            return isEditable && !hasMarkedText() && noteUndoManager.canUndo
+        case #selector(redo(_:)):
+            item.title = noteUndoManager.redoMenuItemTitle
+            return isEditable && !hasMarkedText() && noteUndoManager.canRedo
+        default:
+            return super.validateMenuItem(item)
+        }
+    }
 
     public static func make() -> NoteTextView {
         let storage = NSTextStorage()
@@ -181,8 +218,8 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         autoresizingMask = [.width]
         minSize = NSSize(width: 0, height: 0)
         maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        insertionPointColor = Theme.NS.accent
-        selectedTextAttributes = [.backgroundColor: Theme.NS.selection]
+        insertionPointColor = .textInsertionPointColor
+        selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor, .foregroundColor: NSColor.selectedTextColor]
         linkTextAttributes = [.cursor: NSCursor.pointingHand]
         typingAttributes = defaultTypingAttributes()
         setAccessibilityLabel("Note body")
@@ -191,6 +228,23 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     deinit { if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) } }
+
+    private var waitingForWindow = false
+
+    /// A one-shot request follows this particular editor to its own window.
+    /// A delayed app-wide action can instead steal focus in another document.
+    func requestWritingFocus() {
+        guard let window else { waitingForWindow = true; return }
+        waitingForWindow = false
+        guard isEditable else { return }
+        if !window.isKeyWindow { window.initialFirstResponder = self }
+        window.makeFirstResponder(self)
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if waitingForWindow, window != nil { requestWritingFocus() }
+    }
 
     public override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
@@ -285,6 +339,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     // MARK: - Loading and extracting
 
     public func setBlocks(_ blocks: [ContentBlock]) {
+        breakUndoCoalescing()
         isLoading = true
         // An empty note still holds one empty paragraph, so the caret always sits in a real block.
         let blocks = blocks.isEmpty ? [ContentBlock(kind: .paragraph)] : blocks
@@ -347,11 +402,32 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public override func didChangeText() {
+        editGeneration &+= 1
         ensureTerminator()
         flushDisplay()
         super.didChangeText()
         scheduleOverlayLayout()
         host?.noteTextDidChange()
+        scheduleDeferredInsertions()
+    }
+
+    public override func unmarkText() {
+        let composing = hasMarkedText()
+        super.unmarkText()
+        if composing, !hasMarkedText() { host?.noteTextDidChange() }
+        scheduleDeferredInsertions()
+    }
+
+    private func scheduleDeferredInsertions() {
+        guard !afterComposition.isEmpty, !hasMarkedText() else { return }
+        DispatchQueue.main.async { [weak self] in self?.finishDeferredInsertions() }
+    }
+
+    func finishDeferredInsertions() {
+        guard !hasMarkedText(), !afterComposition.isEmpty else { return }
+        let work = afterComposition
+        afterComposition.removeAll()
+        for insert in work { insert() }
     }
 
     /// Every block ends with a newline, so the last paragraph can carry its attributes even when empty.
@@ -496,6 +572,22 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         }
     }
 
+    /// Resolve the task again after a reload or insertion. The checklist must
+    /// never change the writer's selection or apply a stale paragraph offset.
+    func setTaskChecked(_ checked: Bool, id: UUID) {
+        guard isEditable, !hasMarkedText(), let storage = textStorage else { return }
+        var location: Int?
+        storage.enumerateAttribute(.snBlockID, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+            if value as? String == id.uuidString { location = range.location; stop.pointee = true }
+        }
+        guard let location else { return }
+        let task = paragraphInfo(at: location)
+        guard task.range.location == location, task.kind == .task, task.checked != checked else { return }
+        editAttributes(in: task.range, actionName: checked ? "Check" : "Uncheck") { storage in
+            storage.addAttribute(.snChecked, value: checked, range: task.range)
+        }
+    }
+
     public func isInlineActive(_ key: NSAttributedString.Key) -> Bool {
         let selection = selectedRange()
         guard let storage = textStorage, selection.length > 0, NSMaxRange(selection) <= storage.length else { return typingAttributes[key] as? Bool ?? false }
@@ -578,7 +670,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
 
     /// Inserts whole blocks as their own paragraphs at (or right after) the caret's paragraph.
     public func insertBlocks(_ blocks: [ContentBlock], at characterIndex: Int? = nil, actionName: String = "Insert") {
-        guard !blocks.isEmpty, let storage = textStorage else { return }
+        guard isEditable, !blocks.isEmpty, let storage = textStorage else { return }
         let text = NSMutableAttributedString()
         for block in blocks { text.append(BlockTextConverter.paragraph(for: block, aspect: { [weak self] in self?.host?.aspect(forAttachment: $0) })) }
         let location = characterIndex ?? selectedRange().location
@@ -659,7 +751,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
 
     /// Replaces an embedded block's content (caption, table cells, code, size) as an undoable change.
     public func updateEmbed(_ block: ContentBlock, actionName: String) {
-        guard let (attachment, range) = attachmentLocation(for: block.id), attachment.block != block else { return }
+        guard isEditable, let (attachment, range) = attachmentLocation(for: block.id), attachment.block != block else { return }
         let old = attachment.block
         attachment.block = block
         attachment.contentHeight = 0
@@ -679,7 +771,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public func removeEmbed(_ blockID: UUID) {
-        guard let (_, range) = attachmentLocation(for: blockID) else { return }
+        guard isEditable, let (_, range) = attachmentLocation(for: blockID) else { return }
         let para = (string as NSString).paragraphRange(for: range)
         replace(para, with: NSAttributedString(), actionName: "Delete", selectAfter: para.location)
     }
@@ -741,6 +833,10 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
 
     // MARK: - Accessibility
 
+    // AppKit can report a custom text document as disabled even while it
+    // receives input. Mirror the model's read-only state for assistive clients.
+    public override func isAccessibilityEnabled() -> Bool { isEditable }
+
     /// Embedded blocks are ordinary subviews laid over their attachment characters. A text view reports no children of
     /// its own, so without this VoiceOver could not reach an image, table, code block or player inside a note.
     public override func accessibilityChildren() -> [Any]? {
@@ -773,18 +869,24 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     }
 
     public override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        if hasMarkedText() {
+            super.insertText(insertString, replacementRange: replacementRange)
+            return
+        }
         let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string ?? ""
         if selectedRange().length == 0 { escapeEmbedParagraph() }
         if text == " ", applyMarkdownShortcut() { return }
         super.insertText(insertString, replacementRange: replacementRange)
     }
 
-    /// "- ", "1. ", "[] ", "# ", "> " at the start of a plain paragraph turn it into that kind of block.
+    /// Returning in a list already creates a marker. A writer who supplies
+    /// another marker explicitly is choosing the list style for this line.
     private func applyMarkdownShortcut() -> Bool {
         let selection = selectedRange()
-        guard selection.length == 0 else { return false }
+        guard isEditable, selection.length == 0 else { return false }
         let info = paragraphInfo(at: selection.location)
-        guard info.kind == .paragraph, info.range.length > 0 else { return false }
+        let continuing = [.bullet, .numbered, .task].contains(info.kind)
+        guard info.kind == .paragraph || continuing, info.range.length > 0 else { return false }
         let prefixLength = selection.location - info.range.location
         guard prefixLength > 0, prefixLength <= 3 else { return false }
         let prefix = (string as NSString).substring(with: NSRange(location: info.range.location, length: prefixLength))
@@ -800,9 +902,10 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
         default: kind = nil
         }
         guard let kind else { return false }
+        if continuing, ![.bullet, .numbered, .task].contains(kind) { return false }
         undoManager?.beginUndoGrouping()
         replace(NSRange(location: info.range.location, length: prefixLength), with: NSAttributedString(), actionName: "Format", selectAfter: info.range.location)
-        setKind(kind)
+        if kind != info.kind { setKind(kind) }
         undoManager?.endUndoGrouping()
         return true
     }
@@ -988,50 +1091,117 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     public override func paste(_ sender: Any?) { pasteContents(of: .general, plainOnly: false) }
     public override func pasteAsPlainText(_ sender: Any?) { pasteContents(of: .general, plainOnly: true) }
 
-    private func pasteContents(of pboard: NSPasteboard, plainOnly: Bool) {
+    func pasteContents(of pboard: NSPasteboard, plainOnly: Bool) {
         guard isEditable else { NSSound.beep(); return }
-        if !plainOnly, let data = pboard.data(forType: .shadowNotesBlocks), let blocks = try? JSONDecoder().decode([ContentBlock].self, from: data),
-           let clean = try? Validation.sanitizeBlocks(blocks) {
-            insertInline(clean); return
+        if !plainOnly, let data = pboard.data(forType: .shadowNotesBlocks), let blocks = try? JSONDecoder().decode([ContentBlock].self, from: data) {
+            if let clean = checkedPaste(blocks) { insertInline(clean) }
+            return
         }
         if !plainOnly, let urls = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             insertFiles(urls, at: nil); return
         }
         let hasText = pboard.availableType(from: [.string, .rtf]) != nil
         if !plainOnly, !hasText, let type = pboard.availableType(from: [.png, .tiff]), let data = pboard.data(forType: type) {
-            var png = data
-            if type == .tiff, let rep = NSBitmapImageRep(data: data), let converted = rep.representation(using: .png, properties: [:]) { png = converted }
-            if let block = host?.importImageData(png, suggestedName: "Pasted Image.png") { insertBlocks([block], actionName: "Paste Image") }
+            let name = type == .tiff ? "Pasted Image.tiff" : "Pasted Image.png"
+            if data.count > 4 * 1024 * 1024, let model = host as? NoteEditorModel {
+                model.pasteLargeBitmap(data, filename: name)
+            } else if let block = host?.importImageData(data, suggestedName: name) {
+                insertBlocks([block], actionName: "Paste Image")
+            }
             return
         }
         // RTF only: it never needs the network. HTML is deliberately not parsed.
         if !plainOnly, let rtf = pboard.data(forType: .rtf), let rich = NSAttributedString(rtf: rtf, documentAttributes: nil), rich.length > 0 {
-            let blocks = (try? Validation.sanitizeBlocks(BlockTextConverter.blocks(fromForeign: rich))) ?? []
-            if !blocks.isEmpty { insertInline(blocks); return }
+            let blocks = BlockTextConverter.blocks(fromForeign: rich)
+            if !blocks.isEmpty {
+                if let clean = checkedPaste(blocks) { insertInline(clean) }
+                return
+            }
         }
         guard let string = pboard.string(forType: .string), !string.isEmpty else { return }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         if !plainOnly, !trimmed.contains(where: \.isWhitespace), trimmed.hasPrefix("http"), let safe = Validation.safeLink(trimmed) {
             // A pasted address becomes linked text. Nothing is fetched.
-            insertInline([ContentBlock(kind: .paragraph, runs: [InlineRun(trimmed, link: safe)])]); return
+            if let clean = checkedPaste([ContentBlock(kind: .paragraph, runs: [InlineRun(trimmed, link: safe)])]) {
+                insertInline(clean)
+            }
+            return
         }
         let blocks = BlockTextConverter.blocks(fromPlainText: string)
-        insertInline((try? Validation.sanitizeBlocks(blocks)) ?? blocks)
+        if let clean = checkedPaste(blocks) { insertInline(clean) }
+    }
+
+    /// A slow copy can outlive the caret, the paragraph or the entire editor.
+    /// Resolve the block identity again before inserting in a changing document.
+    struct ImportAnchor {
+        let blockID: String?
+        let atStart: Bool
+        let selection: NSRange
+        let generation: UInt64
+    }
+
+    func importAnchor(at index: Int? = nil) -> ImportAnchor {
+        let location = index ?? selectedRange().location
+        let info = paragraphInfo(at: location)
+        let id = info.range.length == 0 ? nil : textStorage?.attribute(.snBlockID, at: info.range.location, effectiveRange: nil) as? String
+        return ImportAnchor(blockID: id, atStart: location == info.range.location, selection: selectedRange(), generation: editGeneration)
+    }
+
+    func insertImported(_ blocks: [ContentBlock], near anchor: ImportAnchor, name: String, completion: @escaping (Bool) -> Void) {
+        guard isEditable, let storage = textStorage, !blocks.isEmpty else { completion(false); return }
+        if hasMarkedText() {
+            afterComposition.append { [weak self] in
+                guard let self else { completion(false); return }
+                self.insertImported(blocks, near: anchor, name: name, completion: completion)
+            }
+            return
+        }
+        var target = NSRange(location: storage.length, length: 0)
+        if let id = anchor.blockID {
+            storage.enumerateAttribute(.snBlockID, in: NSRange(location: 0, length: storage.length)) { value, range, stop in
+                guard value as? String == id else { return }
+                let info = self.paragraphInfo(at: range.location)
+                if !info.isEmbed && info.contentLength == 0 { target = info.range }
+                else { target.location = anchor.atStart ? info.range.location : NSMaxRange(info.range) }
+                stop.pointee = true
+            }
+        } else if storage.length > 0, anchor.generation == editGeneration {
+            let info = paragraphInfo(at: anchor.selection.location)
+            if !info.isEmbed && info.contentLength == 0 { target = info.range }
+            else { target.location = NSMaxRange(info.range) }
+        }
+        let live = selectedRange()
+        let preserve = editGeneration != anchor.generation || live != anchor.selection
+        let text = NSMutableAttributedString()
+        for block in blocks { text.append(BlockTextConverter.paragraph(for: block, aspect: { [weak self] in self?.host?.aspect(forAttachment: $0) })) }
+        let before = editGeneration
+        breakUndoCoalescing()
+        replace(target, with: text, actionName: name)
+        guard editGeneration != before else { completion(false); return }
+        if preserve {
+            func adjusted(_ index: Int) -> Int {
+                if index < target.location { return index }
+                return min(storage.length, max(index, NSMaxRange(target)) + text.length - target.length)
+            }
+            let start = adjusted(live.location)
+            setSelectedRange(NSRange(location: start, length: adjusted(NSMaxRange(live)) - start))
+        } else {
+            setSelectedRange(NSRange(location: target.location + text.length, length: 0))
+            scrollRangeToVisible(selectedRange())
+        }
+        completion(true)
     }
 
     public func insertFiles(_ urls: [URL], at characterIndex: Int?) {
         guard isEditable, let host else { return }
-        let anchor = characterIndex ?? selectedRange().location
-        let fallbackNoteID = (host as? NoteEditorModel)?.noteID
-        let fallbackServices = (host as? NoteEditorModel)?.services
+        let anchor = importAnchor(at: characterIndex)
+        if let model = host as? NoteEditorModel {
+            model.addFiles(urls, near: anchor, name: "Add Files")
+            return
+        }
         Task { @MainActor [weak self] in
             let blocks = await host.importFiles(urls)
-            guard !blocks.isEmpty else { return }
-            if let self, self.window != nil, self.isEditable {
-                self.insertBlocks(blocks, at: min(anchor, self.textStorage?.length ?? 0), actionName: "Add Files")
-            } else if let noteID = fallbackNoteID, let services = fallbackServices {
-                NoteEditorModel.appendBlocksDirectly(blocks, to: noteID, in: services)
-            }
+            self?.insertImported(blocks, near: anchor, name: "Add Files") { _ in }
         }
     }
 
@@ -1070,9 +1240,7 @@ public final class NoteTextView: NSTextView, NSTextStorageDelegate, NSLayoutMana
     /// Pastes clipboard text as formatted blocks, e.g. an agent's Markdown answer.
     @objc public func snPasteMarkdown(_ sender: Any?) {
         guard isEditable, let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { NSSound.beep(); return }
-        let parsed = Markdown.parse(String(text.prefix(400_000)), extractTitle: false)
-        guard let blocks = try? Validation.sanitizeBlocks(parsed.blocks, regenerateIDs: true), !blocks.isEmpty else { NSSound.beep(); return }
-        insertBlocks(blocks, actionName: "Paste Markdown")
+        pasteMarkdown(text)
     }
 
     @objc public func snToggleBold(_ sender: Any?) { toggleInline(.snBold, actionName: "Bold") }

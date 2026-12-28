@@ -197,6 +197,11 @@ public final class AgentBridge: @unchecked Sendable {
     }
 
     private func serve(_ conn: Int32) {
+        // Darwin propagates the listener's O_NONBLOCK flag through accept.
+        // The worker must wait for the first byte and between messages.
+        // Preserve nonblocking accept and the separate per-line deadline.
+        let flags = fcntl(conn, F_GETFL)
+        guard flags >= 0, fcntl(conn, F_SETFL, flags & ~O_NONBLOCK) == 0 else { return }
         UnixSocket.setTimeouts(conn, seconds: Self.idleTimeoutSeconds)
         var carry = Data()
         while true {

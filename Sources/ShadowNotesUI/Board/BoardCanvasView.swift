@@ -18,9 +18,66 @@ struct BoardCanvasRepresentable: NSViewRepresentable {
     }
 }
 
+/// Command-Return is a key equivalent on macOS. It does not always reach the
+/// text delegate as insertNewline, especially inside a SwiftUI command scene.
+private final class BoardTextView: NSTextView {
+    var commit: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        if !isEditable, [36, 76, 48, 53].contains(event.keyCode),
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            commit?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, !hasMarkedText(),
+           event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+           event.keyCode == 36 || event.keyCode == 76, let commit {
+            commit()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    @objc func undo(_ sender: Any?) {
+        guard !hasMarkedText(), let manager = undoManager, manager.canUndo else { return }
+        breakUndoCoalescing()
+        manager.undo()
+    }
+
+    @objc func redo(_ sender: Any?) {
+        guard !hasMarkedText(), let manager = undoManager, manager.canRedo else { return }
+        breakUndoCoalescing()
+        manager.redo()
+    }
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(undo(_:)):
+            item.title = undoManager?.undoMenuItemTitle ?? "Undo"
+            return !hasMarkedText() && undoManager?.canUndo == true
+        case #selector(redo(_:)):
+            item.title = undoManager?.redoMenuItemTitle ?? "Redo"
+            return !hasMarkedText() && undoManager?.canRedo == true
+        default: return super.validateMenuItem(item)
+        }
+    }
+}
+
+/// An AX client resolves a child and queries its attributes in separate calls.
+/// Retain each visible child across those calls, including selection changes.
+private final class CanvasElement: NSAccessibilityElement {
+    var press: (() -> Bool)?
+    override func accessibilityPerformPress() -> Bool { press?() ?? false }
+}
+
 /// The board canvas: one layer-backed view that draws every card and connection itself and handles all input.
 final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation {
     let model: BoardModel
+    private var accessibleElements: [String: CanvasElement] = [:]
 
     private enum Drag {
         case none
@@ -32,12 +89,16 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     }
 
     private var drag = Drag.none
+    private var dragStart: (BoardModel.SelectionSnapshot, BoardCamera)?
     private var spaceDown = false { didSet { if spaceDown != oldValue { window?.invalidateCursorRects(for: self) } } }
     private var pendingPoint: CGPoint?
     private var connectionTarget: UUID?
     private var rubberBand: CGRect?
     private var editor: NSTextView?
+    private var editorSession: UUID?
+    private var checkpoint: DispatchWorkItem?
     private var editorScroll: NSScrollView?
+    private var closeDetailsButton: NSButton?
     private(set) var editingNodeID: UUID?
     private(set) var editingEdgeID: UUID?
     private var isCommitting = false
@@ -64,11 +125,19 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         model.setViewSize(newSize)
+        if editor?.isEditable == false { layoutEditor() }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         model.setViewSize(bounds.size)
+        applyRequestedFocus()
+    }
+
+    func applyRequestedFocus() {
+        guard model.needsCanvasFocus, let window, !model.isReadOnly else { return }
+        if !window.isKeyWindow { window.initialFirstResponder = self }
+        if window.makeFirstResponder(self) { model.needsCanvasFocus = false }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -85,11 +154,30 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
 
     func cameraChanged() { needsDisplay = true; layoutEditor() }
     func contentChanged() {
+        if editor?.isEditable == false { endEditing() }
         needsDisplay = true
+        // Clients may keep the same connection object through label edits, arrow changes and Undo.
+        if accessibleElements.keys.contains(where: { $0.hasPrefix("board.edge.") }) {
+            let nodes = Dictionary(uniqueKeysWithValues: model.document.nodes.map { ($0.id, $0) })
+            for edge in model.document.edges {
+                guard let element = accessibleElements["board.edge.\(edge.id.uuidString)"],
+                      let a = nodes[edge.from], let b = nodes[edge.to] else { continue }
+                let label = connectionLabel(edge, from: a, to: b)
+                if element.accessibilityLabel() != label {
+                    element.setAccessibilityLabel(label)
+                    NSAccessibility.post(element: element, notification: .titleChanged)
+                }
+            }
+        }
         NSAccessibility.post(element: self, notification: .layoutChanged)
     }
     func selectionChanged() {
+        if editor?.isEditable == false { endEditing() }
         needsDisplay = true
+        for (key, element) in accessibleElements {
+            guard let id = UUID(uuidString: String(key.suffix(36))) else { continue }
+            element.setAccessibilitySelected(key.hasPrefix("board.node.") ? model.selection.contains(id) : model.selectedEdges.contains(id))
+        }
         NSAccessibility.post(element: self, notification: .selectedChildrenChanged)
     }
 
@@ -136,6 +224,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     override func mouseDown(with event: NSEvent) {
         if editor != nil { endEditing() }
         window?.makeFirstResponder(self)
+        dragStart = (model.selectedContent, model.camera)
         let v = viewPoint(event), b = model.camera.toBoard(v)
         let shift = event.modifierFlags.contains(.shift)
         if spaceDown { drag = .pan(last: v); NSCursor.closedHand.set(); return }
@@ -152,7 +241,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
             if !model.isReadOnly { model.toggleChecklist(nodeID: id, index: index) }
         case .node(let id):
             guard let node = model.node(id) else { return }
-            if event.clickCount == 2 { model.select([id]); model.activate(node); return }
+            if event.clickCount == 2 { model.select([id]); activateCard(node); return }
             if shift {
                 var s = model.selection
                 if s.contains(id) { s.remove(id) } else { s.insert(id) }
@@ -226,6 +315,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     override func mouseUp(with event: NSEvent) {
         let finished = drag
         drag = .none
+        dragStart = nil
         switch finished {
         case .none: break
         case .pan: if spaceDown { NSCursor.openHand.set() } else { NSCursor.arrow.set() }
@@ -249,7 +339,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         case .band:
             rubberBand = nil
         }
-        model.isInteracting = editor != nil
+        model.isInteracting = editor?.isEditable == true
         needsDisplay = true
     }
 
@@ -264,7 +354,11 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         model.camera.pan(byView: CGSize(width: dx, height: dy))
     }
 
-    override func otherMouseDown(with event: NSEvent) { drag = .pan(last: viewPoint(event)); NSCursor.closedHand.set() }
+    override func otherMouseDown(with event: NSEvent) {
+        dragStart = (model.selectedContent, model.camera)
+        drag = .pan(last: viewPoint(event))
+        NSCursor.closedHand.set()
+    }
     override func otherMouseDragged(with event: NSEvent) { mouseDragged(with: event) }
     override func otherMouseUp(with event: NSEvent) { mouseUp(with: event) }
 
@@ -289,8 +383,37 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
 
     // MARK: Keyboard
 
+    @discardableResult
+    func cancelDrag() -> Bool {
+        switch drag {
+        case .none: return false
+        case .move(let originals, _, _, _): model.previewNodes(Array(originals.values))
+        case .resize(let original, _, _): model.previewNodes([original])
+        case .pan: NSCursor.arrow.set()
+        case .band, .connect: break
+        }
+        drag = .none
+        pendingPoint = nil
+        connectionTarget = nil
+        rubberBand = nil
+        if let (selection, camera) = dragStart {
+            model.restoreSelection(selection)
+            model.camera = camera
+        }
+        dragStart = nil
+        model.isInteracting = editor?.isEditable == true
+        needsDisplay = true
+        return true
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if !cancelDrag() { model.select([]) }
+    }
+
     override func keyDown(with event: NSEvent) {
         let command = event.modifierFlags.contains(.command), shift = event.modifierFlags.contains(.shift)
+        if event.keyCode == 53 { cancelOperation(self); return }
+        if case .none = drag {} else { return }
         switch event.keyCode {
         case 51, 117: model.run(.delete)
         case 123, 124, 125, 126:
@@ -298,18 +421,23 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
             let dx: Double = event.keyCode == 123 ? -1 : (event.keyCode == 124 ? 1 : 0)
             let dy: Double = event.keyCode == 126 ? -1 : (event.keyCode == 125 ? 1 : 0)
             if model.selection.isEmpty { model.camera.pan(byView: CGSize(width: -dx * 60, height: -dy * 60)) }
+            else if event.modifierFlags.contains(.option) { model.resizeSelection(dx: dx * step, dy: dy * step) }
             else { model.nudge(dx: dx * step, dy: dy * step) }
-        case 48: cycleSelection(backward: shift)
+            if let id = model.selectionOrder.last, let current = model.node(id),
+               !model.camera.visibleRect(viewSize: bounds.size).intersects(current.rect) { model.center(on: id) }
+        case 48: cycleSelection(backward: shift, extending: event.modifierFlags.contains(.option))
         case 36, 76:
             if model.selection.count == 1, let node = model.selectedNodes.first {
-                if !model.isReadOnly && Self.isTextEditable(node.kind) && !(node.kind == .link && !node.url.isEmpty && !command) { beginEditing(nodeID: node.id) } else { model.activate(node) }
+                if !model.isReadOnly && Self.isTextEditable(node.kind) && !(node.kind == .link && !node.url.isEmpty && !command) { beginEditing(nodeID: node.id) } else { activateCard(node) }
             } else if !model.isReadOnly, model.selectedEdges.count == 1, let id = model.selectedEdges.first { beginEditing(edgeID: id) }
             else if !model.isReadOnly, model.selection.isEmpty && model.selectedEdges.isEmpty { model.addNode(.text) }
-        case 53:
-            if case .connect = drag { drag = .none; pendingPoint = nil; connectionTarget = nil; model.isInteracting = false; needsDisplay = true }
-            else { model.select([]) }
         case 49: spaceDown = true
         default:
+            if event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+               event.charactersIgnoringModifiers?.lowercased() == "c" {
+                cycleConnection(backward: shift)
+                return
+            }
             guard command, let key = event.charactersIgnoringModifiers?.lowercased() else { super.keyDown(with: event); return }
             switch key {
             case "d": model.run(.duplicate)
@@ -328,18 +456,47 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         super.keyUp(with: event)
     }
 
-    override func resignFirstResponder() -> Bool { spaceDown = false; return super.resignFirstResponder() }
+    override func resignFirstResponder() -> Bool {
+        spaceDown = false
+        cancelDrag()
+        return super.resignFirstResponder()
+    }
 
-    private func cycleSelection(backward: Bool) {
-        let ordered = model.document.nodes.sorted { ($0.y, $0.x) < ($1.y, $1.x) }
+    func cycleConnection(backward: Bool) {
+        guard case .none = drag else { return }
+        endEditing()
+        let edges = model.document.edges
+        guard !edges.isEmpty else { return }
+        let current = edges.firstIndex { model.selectedEdges.contains($0.id) }
+        let index = backward
+            ? ((current ?? 0) + edges.count - 1) % edges.count
+            : ((current ?? -1) + 1) % edges.count
+        let edge = edges[index]
+        guard let a = model.node(edge.from), let b = model.node(edge.to) else { return }
+        window?.makeFirstResponder(self)
+        let offset = BoardGeometry.parallelOffsets(for: edges)[edge.id] ?? 0
+        let point = BoardGeometry.edgePath(from: a.rect, to: b.rect, offset: offset).labelPoint
+        var camera = model.camera
+        if camera.zoom < 1 || !bounds.insetBy(dx: 85, dy: 20).contains(camera.toView(point)) {
+            camera.zoom = max(1, camera.zoom)
+            camera.center(on: point, viewSize: bounds.size)
+            model.camera = camera
+        }
+        model.select([], edges: [edge.id])
+        model.services.announce("\(connectionLabel(edge, from: a, to: b)), \(index + 1) of \(edges.count)", .medium)
+    }
+
+    private func cycleSelection(backward: Bool, extending: Bool) {
+        let ordered = model.readingOrder
         guard !ordered.isEmpty else {
             if backward { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
             return
         }
         var index = backward ? ordered.count - 1 : 0
-        if let current = model.selection.first, model.selection.count == 1, let i = ordered.firstIndex(where: { $0.id == current }) {
+        if let current = model.selectionOrder.last, let i = ordered.firstIndex(where: { $0.id == current }) {
             let next = i + (backward ? -1 : 1)
             if next < 0 || next >= ordered.count {
+                if extending { return }
                 // Exit the canvas at its boundary so keyboard focus is never trapped (WCAG 2.1.2).
                 model.select([])
                 if backward { window?.selectPreviousKeyView(self) } else { window?.selectNextKeyView(self) }
@@ -348,7 +505,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
             index = next
         }
         let node = ordered[index]
-        model.select([node.id])
+        model.select(extending ? model.selection.union([node.id]) : [node.id])
         if !model.camera.visibleRect(viewSize: bounds.size).insetBy(dx: 20, dy: 20).contains(node.rect) { model.center(on: node.id) }
         NSAccessibility.post(element: self, notification: .announcementRequested,
                              userInfo: [.announcement: model.accessibilityLabel(for: node), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
@@ -357,7 +514,17 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     // MARK: Responder actions (Edit menu)
 
     @objc func copy(_ sender: Any?) { model.copySelection() }
-    @objc func cut(_ sender: Any?) { model.copySelection(); model.run(.delete) }
+    @objc func cut(_ sender: Any?) {
+        guard !model.isReadOnly else { return }
+        let ids = model.selection, revision = model.item?.revision
+        guard model.copySelection() else { return }
+        guard model.selection == ids, model.item?.revision == revision else {
+            model.services.notice("The board or selection changed while copying. No cards were cut.")
+            return
+        }
+        // Removing cards also removes incident connections. Keep unrelated selected edges.
+        model.perform(BoardChange(deleteNodeIDs: Array(ids)), "Cut")
+    }
     @objc func paste(_ sender: Any?) {
         let mouse = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) } ?? .zero
         let point = bounds.contains(mouse) ? model.camera.toBoard(mouse) : model.viewCenter
@@ -509,6 +676,34 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
 
     private static func isSingleLine(_ kind: NodeKind) -> Bool { [.frame, .image, .media, .file].contains(kind) }
 
+    private func readOnlyDetails(for node: BoardNode) -> String? {
+        guard model.isReadOnly else { return nil }
+        switch node.kind {
+        case .text, .sticky, .frame: return node.text
+        case .checklist:
+            let rows = node.checklist.map { entry in
+                let state = entry.done ? "Checked" : "Unchecked"
+                return "\(state): \(entry.text.isEmpty ? "Untitled item" : entry.text)"
+            }
+            return ([node.text] + rows).filter { !$0.isEmpty }.joined(separator: "\n")
+        default: return nil // Preserve opening links, files, media and referenced notes.
+        }
+    }
+
+    private func activateCard(_ node: BoardNode) {
+        guard let details = readOnlyDetails(for: node) else { model.activate(node); return }
+        endEditing()
+        // No edit target, draft or undo transaction. The reader stays independent of board zoom.
+        installEditor(text: details.isEmpty ? "Empty card" : details, fontSize: Theme.Font.bodySize,
+                      weight: .regular, background: Theme.NS.paper, textColor: Theme.NS.ink, readOnly: true)
+    }
+
+    @objc private func closeCardDetails(_ sender: NSButton) {
+        guard sender === closeDetailsButton else { return }
+        endEditing()
+        window?.makeFirstResponder(self)
+    }
+
     func beginEditing(nodeID: UUID) {
         guard !model.isReadOnly, let node = model.node(nodeID), Self.isTextEditable(node.kind) else { return }
         endEditing()
@@ -529,10 +724,11 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         editor?.setAccessibilityLabel("Connection label")
     }
 
-    private func installEditor(text: String, fontSize: CGFloat, weight: NSFont.Weight, background: NSColor, textColor: NSColor) {
-        let zoom = model.camera.zoom
+    private func installEditor(text: String, fontSize: CGFloat, weight: NSFont.Weight, background: NSColor, textColor: NSColor,
+                               readOnly: Bool = false) {
+        let zoom = readOnly ? 1 : model.camera.zoom
         let scroll = NSScrollView()
-        scroll.hasVerticalScroller = false
+        scroll.hasVerticalScroller = readOnly
         scroll.drawsBackground = true
         scroll.backgroundColor = background
         scroll.borderType = .noBorder
@@ -540,9 +736,20 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         scroll.layer?.cornerRadius = 6
         scroll.layer?.borderWidth = 2
         scroll.layer?.borderColor = Theme.NS.accent.cgColor
-        let tv = NSTextView()
+        let tv = BoardTextView()
+        tv.commit = { [weak self] in self?.endEditing() }
         tv.isRichText = false
-        tv.allowsUndo = true
+        tv.allowsUndo = !readOnly
+        if readOnly {
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.setAccessibilityLabel("Card details, read-only")
+            tv.setAccessibilityHelp("Press Escape to return to the board.")
+            let close = NSButton(title: "Close Details", target: self, action: #selector(closeCardDetails(_:)))
+            close.sizeToFit()
+            addSubview(close)
+            closeDetailsButton = close
+        }
         tv.font = .systemFont(ofSize: max(9, fontSize * zoom), weight: weight)
         tv.textColor = textColor
         tv.insertionPointColor = Theme.NS.accent
@@ -555,20 +762,27 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         tv.delegate = self
         tv.isAutomaticQuoteSubstitutionEnabled = false
         editorUndoManager = UndoManager()
+        editorSession = nil
         scroll.documentView = tv
         addSubview(scroll)
         editor = tv; editorScroll = scroll
         layoutEditor()
-        model.isInteracting = true
+        model.isInteracting = !readOnly
         window?.makeFirstResponder(tv)
-        tv.selectAll(nil)
+        if readOnly { tv.setSelectedRange(NSRange(location: 0, length: 0)) }
+        else { tv.selectAll(nil) }
         needsDisplay = true
     }
 
     private func layoutEditor() {
         guard let scroll = editorScroll else { return }
         let camera = model.camera
-        if let id = editingNodeID, let node = model.node(id) {
+        if let close = closeDetailsButton {
+            let panel = bounds.insetBy(dx: min(12, bounds.width / 4), dy: min(12, bounds.height / 4))
+            close.setFrameOrigin(NSPoint(x: panel.maxX - close.frame.width, y: panel.minY))
+            scroll.frame = CGRect(x: panel.minX, y: close.frame.maxY + 4, width: panel.width,
+                                  height: max(0, panel.maxY - close.frame.maxY - 4))
+        } else if let id = editingNodeID, let node = model.node(id) {
             var rect = camera.toView(node.rect)
             if node.kind == .frame { rect.size.height = max(26, 30 * camera.zoom) }
             if node.kind == .image || node.kind == .media || node.kind == .file { rect = CGRect(x: rect.minX, y: rect.maxY - max(26, 28 * camera.zoom), width: rect.width, height: max(26, 28 * camera.zoom)) }
@@ -586,15 +800,21 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     func endEditing() {
         guard let tv = editor, !isCommitting else { return }
         isCommitting = true
+        checkpoint?.cancel()
+        checkpoint = nil
+        let session = editorSession
+        editorSession = nil
         let text = tv.string
         let nodeID = editingNodeID, edgeID = editingEdgeID
         editor = nil; editingNodeID = nil; editingEdgeID = nil
         let hadFocus = window?.firstResponder === tv
         tv.delegate = nil
+        closeDetailsButton?.removeFromSuperview()
+        closeDetailsButton = nil
         editorScroll?.removeFromSuperview()
         editorScroll = nil
-        if let nodeID { model.commitEdit(nodeID: nodeID, text: text) }
-        if let edgeID { model.commitEdgeLabel(edgeID: edgeID, label: text) }
+        if let nodeID { model.commitEdit(nodeID: nodeID, text: text, session: session) }
+        if let edgeID { model.commitEdgeLabel(edgeID: edgeID, label: text, session: session) }
         if hadFocus { window?.makeFirstResponder(self) }
         isCommitting = false
         if case .none = drag { model.isInteracting = false }
@@ -602,6 +822,24 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     }
 
     func textDidEndEditing(_ notification: Notification) { endEditing() }
+
+    func textDidChange(_ notification: Notification) {
+        guard let editor, editor.isEditable, notification.object as? NSTextView === editor,
+              !editor.hasMarkedText(), checkpoint == nil else { return }
+        // Throttle instead of postponing indefinitely during continuous typing.
+        let work = DispatchWorkItem { [weak self, weak editor] in
+            guard let self, let editor, self.editor === editor else { return }
+            self.checkpoint = nil
+            guard !editor.hasMarkedText() else { return }
+            let draft = self.model.textDraft(editor.string, session: self.editorSession ?? UUID())
+            self.editorSession = draft.id
+            do {
+                try self.model.store.checkpointDraft(draft.id, noteID: draft.boardID, title: draft.title, blocks: draft.blocks)
+            } catch { self.model.services.report(error) }
+        }
+        checkpoint = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
 
     /// Typing gets its own undo stack while the editor is open; the finished edit lands on the board's stack as one step.
     private var editorUndoManager = UndoManager()
@@ -622,6 +860,7 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
     // MARK: Accessibility
 
     override func isAccessibilityElement() -> Bool { true }
+    override func isAccessibilityEnabled() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .group }
     override func accessibilityRoleDescription() -> String? { "board canvas" }
     override func accessibilityLabel() -> String? {
@@ -629,7 +868,17 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         return "\(model.item?.displayTitle ?? "Board"), \(n) card\(n == 1 ? "" : "s"), \(e) connection\(e == 1 ? "" : "s")"
     }
     override func accessibilityHelp() -> String? {
-        "Press Tab to move between cards, Return to edit or open, arrow keys to move the selected card. The outline panel lists every card."
+        let navigation = "Tab moves between cards. C and Shift-C select the next and previous connections."
+        if model.isReadOnly { return navigation + " This board is in the Trash and is read-only. Return reads or opens a card. Escape closes card details." }
+        return navigation + " Option-Tab extends the selection. Command-L connects selected cards. Return edits or opens. Arrows move cards, Option-arrows resize. Escape cancels a drag."
+    }
+
+    private func connectionLabel(_ edge: BoardEdge, from a: BoardNode, to b: BoardNode) -> String {
+        let from = BoardOutline.title(of: a, itemTitle: model.linkedTitle)
+        let to = BoardOutline.title(of: b, itemTitle: model.linkedTitle)
+        let relation = edge.directed ? "Connection from \(from) to \(to)" : "Connection between \(from) and \(to)"
+        let label = edge.label.isEmpty ? "" : ", labeled \(edge.label)"
+        return relation + label + (edge.directed ? ", arrow" : ", no arrow")
     }
 
     override func accessibilityChildren() -> [Any]? {
@@ -637,20 +886,42 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         let camera = model.camera
         let visibleRect = camera.visibleRect(viewSize: bounds.size)
         let visible = BoardGeometry.visibleNodes(model.document.nodes, in: visibleRect, margin: 0)
-            .sorted { ($0.y, $0.x) < ($1.y, $1.x) }.prefix(300)
+            .sorted { ($0.y, $0.x, $0.z, $0.id.uuidString) < ($1.y, $1.x, $1.z, $1.id.uuidString) }
         let byID = Dictionary(model.document.nodes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        var elements: [NSAccessibilityElement] = visible.map { node -> NSAccessibilityElement in
+        var current: [String: CanvasElement] = [:]
+        func child(_ key: String, label: String, frame: NSRect) -> CanvasElement {
+            let element = accessibleElements[key] ?? CanvasElement()
+            element.setAccessibilityElement(true)
+            element.setAccessibilityParent(self)
+            element.setAccessibilityRole(.button)
+            element.setAccessibilityIdentifier(key)
+            element.setAccessibilityLabel(label)
+            element.setAccessibilityFrame(frame)
+            element.setAccessibilityEnabled(true)
+            current[key] = element
+            return element
+        }
+        var elements: [NSAccessibilityElement] = visible.enumerated().compactMap { index, node -> NSAccessibilityElement? in
+            // Keep selected cards reachable even when Fit puts hundreds of cards on screen.
+            guard index < 300 || model.selection.contains(node.id) else { return nil }
             let frame = window.convertToScreen(convert(camera.toView(node.rect), to: nil))
-            let element = NSAccessibilityElement.element(withRole: .button, frame: frame, label: model.accessibilityLabel(for: node), parent: self) as! NSAccessibilityElement
+            let element = child("board.node.\(node.id.uuidString)", label: model.accessibilityLabel(for: node), frame: frame)
+            let details = readOnlyDetails(for: node)
+            element.setAccessibilityValue(details)
             element.setAccessibilityRoleDescription(node.kind == .frame ? "section" : "card")
             element.setAccessibilitySelected(model.selection.contains(node.id))
-            element.setAccessibilityIdentifier("board.node.\(node.id.uuidString)")
             let id = node.id
+            element.press = { [weak self] in
+                guard let self, self.model.node(id) != nil else { return false }
+                self.window?.makeFirstResponder(self)
+                self.model.select([id])
+                return true
+            }
             element.setAccessibilityCustomActions([
                 NSAccessibilityCustomAction(name: "Select") { [weak self] in self?.model.select([id]); return true },
-                NSAccessibilityCustomAction(name: "Open or edit") { [weak self] in
+                NSAccessibilityCustomAction(name: details != nil ? "Read card" : (model.isReadOnly ? "Open" : "Open or edit")) { [weak self] in
                     guard let self, let n = self.model.node(id) else { return false }
-                    self.model.select([id]); self.model.activate(n); return true
+                    self.model.select([id]); self.activateCard(n); return true
                 },
             ])
             return element
@@ -658,34 +929,43 @@ final class BoardCanvasNSView: NSView, NSTextViewDelegate, NSMenuItemValidation 
         let offsets = BoardGeometry.parallelOffsets(for: model.document.edges)
         var edgeCount = 0
         for edge in model.document.edges {
-            guard edgeCount < 150, let a = byID[edge.from], let b = byID[edge.to] else { continue }
+            guard edgeCount < 150 || (model.selectedEdges.count == 1 && model.selectedEdges.contains(edge.id)),
+                  let a = byID[edge.from], let b = byID[edge.to] else { continue }
             let path = BoardGeometry.edgePath(from: a.rect, to: b.rect, offset: offsets[edge.id] ?? 0)
-            guard path.bounds.intersects(visibleRect) else { continue }
+            guard path.bounds.insetBy(dx: -1, dy: -1).intersects(visibleRect) else { continue }
             edgeCount += 1
             let viewRect = camera.toView(path.bounds).insetBy(dx: -6, dy: -6)
             let frame = window.convertToScreen(convert(viewRect, to: nil))
-            let fromTitle = BoardOutline.title(of: a, itemTitle: { [weak self] in self?.model.lookupItem($0)?.displayTitle })
-            let toTitle = BoardOutline.title(of: b, itemTitle: { [weak self] in self?.model.lookupItem($0)?.displayTitle })
-            let relation = edge.label.isEmpty ? "" : ", labeled \(edge.label)"
-            let label = "Connection from \(fromTitle) to \(toTitle)\(relation)"
-            let element = NSAccessibilityElement.element(withRole: .button, frame: frame, label: label, parent: self) as! NSAccessibilityElement
+            let label = connectionLabel(edge, from: a, to: b)
+            let element = child("board.edge.\(edge.id.uuidString)", label: label, frame: frame)
             element.setAccessibilityRoleDescription("connection")
             element.setAccessibilitySelected(model.selectedEdges.contains(edge.id))
-            element.setAccessibilityIdentifier("board.edge.\(edge.id.uuidString)")
             let edgeID = edge.id
-            element.setAccessibilityCustomActions([
-                NSAccessibilityCustomAction(name: "Select") { [weak self] in self?.model.select([], edges: [edgeID]); return true },
-                NSAccessibilityCustomAction(name: "Edit label") { [weak self] in
-                    guard let self, !self.model.isReadOnly else { return false }
+            element.press = { [weak self] in
+                guard let self, self.model.edge(edgeID) != nil else { return false }
+                self.window?.makeFirstResponder(self)
+                self.model.select([], edges: [edgeID])
+                return true
+            }
+            var actions = [NSAccessibilityCustomAction(name: "Select") { [weak element] in
+                element?.accessibilityPerformPress() ?? false
+            }]
+            if !model.isReadOnly {
+                actions.append(NSAccessibilityCustomAction(name: "Edit label") { [weak self] in
+                    guard let self, !self.model.isReadOnly, self.model.edge(edgeID) != nil else { return false }
                     self.model.select([], edges: [edgeID]); self.beginEditing(edgeID: edgeID); return true
-                },
-            ])
+                })
+            }
+            element.setAccessibilityCustomActions(actions)
             elements.append(element)
         }
+        accessibleElements = current
+        if let editor, let closeDetailsButton { return [editor, closeDetailsButton] + elements.map { $0 as Any } }
+        if let editor { return [editor] + elements.map { $0 as Any } }
         return elements
     }
 
     override func accessibilitySelectedChildren() -> [Any]? {
-        (accessibilityChildren() as? [NSAccessibilityElement])?.filter { $0.isAccessibilitySelected() }
+        accessibilityChildren()?.compactMap { $0 as? NSAccessibilityElement }.filter { $0.isAccessibilitySelected() }
     }
 }

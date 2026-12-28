@@ -8,6 +8,7 @@ import ShadowNotesMedia
 
 /// The Settings window: General, Appearance, Storage & Backups, Connected Agents, Privacy.
 public struct SettingsView: View {
+    @EnvironmentObject private var services: AppServices
     public enum Tab: String, Hashable { case general, appearance, pet, storage, agents, privacy }
     @AppStorage("settingsTab") private var tab: String = Tab.general.rawValue
 
@@ -18,12 +19,12 @@ public struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag(Tab.general.rawValue)
             AppearanceSettings().tabItem { Label("Appearance", systemImage: "circle.lefthalf.filled") }.tag(Tab.appearance.rawValue)
             PetSettings().tabItem { Label("Desktop Pet", systemImage: "pawprint") }.tag(Tab.pet.rawValue)
-            StorageSettings().tabItem { Label("Storage & Backups", systemImage: "externaldrive") }.tag(Tab.storage.rawValue)
+            StorageSettings(job: services.storageJob).tabItem { Label("Storage & Backups", systemImage: "externaldrive") }.tag(Tab.storage.rawValue)
             AgentsSettings().tabItem { Label("Connected Agents", systemImage: "sparkles") }.tag(Tab.agents.rawValue)
             PrivacySettings().tabItem { Label("Privacy", systemImage: "hand.raised") }.tag(Tab.privacy.rawValue)
         }
         .frame(width: 660, height: 540)
-        .overlay(alignment: .top) { BannerView().padding(.top, 8) }
+        .safeAreaInset(edge: .bottom, spacing: 0) { BannerView() }
     }
 
     /// Opens Settings on a given tab the next time it appears.
@@ -83,10 +84,22 @@ extension Text {
 
 // MARK: - General
 
+extension AppServices {
+    func addSampleNotebook() {
+        do {
+            let id = try store.installSampleNotebook()
+            guard let notebook = store.notebook(id) else { throw StorageError.notFound("The sample notebook") }
+            notice("Find “\(notebook.name)” under Notebooks in the sidebar.")
+        } catch { report(error) }
+    }
+}
+
 private struct GeneralSettings: View {
     @EnvironmentObject private var services: AppServices
     @State private var importMode = Preferences.importMode
     @State private var menuBar = Preferences.showMenuBarIcon
+    @State private var captureShortcut = Preferences.captureShortcutEnabled
+    @ObservedObject private var capture = QuickCaptureController.shared
     @State private var ocr = Preferences.recognizeTextInImages
 
     var body: some View {
@@ -100,7 +113,7 @@ private struct GeneralSettings: View {
                 .onChange(of: importMode) { _, v in Preferences.importMode = v }
                 Text(importMode == .copy
                      ? "A copy is kept inside ShadowNotes, so the note still works if the original is moved or deleted. This is the default."
-                     : "ShadowNotes remembers where the file is and uses no extra space. If the original is moved or deleted, the note shows it as missing until you relink it.")
+                     : "ShadowNotes uses the original file. Back it up separately and relink it if it goes missing.")
                     .settingsCaption()
             }
             SettingsGroup(title: "Quick capture") {
@@ -109,31 +122,43 @@ private struct GeneralSettings: View {
                         Preferences.showMenuBarIcon = v
                         NotificationCenter.default.post(name: .menuBarPreferenceDidChange, object: nil)
                     }
-                Text("Jot a thought from anywhere. It lands in your Inbox.").settingsCaption()
+                Toggle("Use ⌃⌘N from other apps", isOn: $captureShortcut)
+                    .onChange(of: captureShortcut) { _, enabled in
+                        Preferences.captureShortcutEnabled = enabled
+                        capture.configure(enabled: enabled)
+                    }
+                if let failure = capture.shortcutFailure {
+                    Label(failure, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(Theme.danger)
+                    Button("Try Again") { capture.configure(enabled: true) }
+                } else {
+                    Text("Save to Inbox with ⌘↩. Escape cancels and returns to your previous app.").settingsCaption()
+                }
             }
             SettingsGroup(title: "Search") {
                 Toggle("Recognize text in images (on this Mac)", isOn: $ocr)
                     .onChange(of: ocr) { _, v in
-                        Preferences.recognizeTextInImages = v
-                        services.indexer.recognizesTextInImages = v
-                        if v { services.store.resetTextExtraction() }
-                        services.indexer.kick()
+                        do {
+                            try services.store.setImageTextEnabled(v)
+                            Preferences.recognizeTextInImages = v
+                            services.indexer.recognizesTextInImages = v
+                            services.indexer.kick()
+                        } catch {
+                            ocr = services.store.imageTextEnabled
+                            services.report(error)
+                        }
                     }
-                Text("Lets search find words inside photos and screenshots. Recognition runs on this Mac using Apple’s Vision framework; images are never uploaded.")
+                Text("Find words in photos and screenshots using on-device recognition. Turning this off removes recognized image text from this library and stops new scans. Original files and existing backups stay unchanged.")
                     .settingsCaption()
             }
             SettingsGroup(title: "Getting started") {
                 HStack {
-                    Button("Add Sample Notebook") {
-                        do { _ = try services.store.installSampleNotebook(); services.notice("Sample Notebook added. You can delete it any time.") }
-                        catch { services.report(error) }
-                    }
+                    Button("Add Sample Notebook") { services.addSampleNotebook() }
                     Button("Show Welcome Again") {
                         Preferences.welcomeDismissed = false
                         NotificationCenter.default.post(name: .showWelcomeAgain, object: nil)
                     }
                 }
-                Text("The sample notebook contains made-up example notes and a board.").settingsCaption()
+                Text("Try example notes and a board. If you already have the sample notebook, this shows where to find it.").settingsCaption()
             }
         }
     }
@@ -181,7 +206,8 @@ private struct AppearanceSettings: View {
 // MARK: - Desktop Pet
 
 private struct PetSettings: View {
-    @State private var enabled = Preferences.petEnabled
+    @AppStorage("petEnabled") private var enabled = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var species = PetSpecies(rawValue: Preferences.petSpecies) ?? .cat
     @State private var palette = PetPalette(rawValue: Preferences.petColor) ?? .obsidian
     @State private var size = PetSize(rawValue: Preferences.petSize) ?? .medium
@@ -193,7 +219,6 @@ private struct PetSettings: View {
     private let previewTimer = Timer.publish(every: 0.22, on: .main, in: .common).autoconnect()
 
     private func syncPet() {
-        Preferences.petEnabled = enabled
         Preferences.petSpecies = species.rawValue
         Preferences.petColor = palette.rawValue
         Preferences.petSize = size.rawValue
@@ -210,8 +235,8 @@ private struct PetSettings: View {
                         PetSpriteView(
                             species: species,
                             palette: palette,
-                            state: previewState,
-                            frame: previewFrame,
+                            state: reduceMotion ? .idle : previewState,
+                            frame: reduceMotion ? 0 : previewFrame,
                             facingRight: true,
                             size: 64
                         )
@@ -219,11 +244,13 @@ private struct PetSettings: View {
                         .background(RoundedRectangle(cornerRadius: 10).fill(Theme.paper))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.separator))
                         .onTapGesture {
+                            guard !reduceMotion else { return }
                             previewState = .hop
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { previewState = .walk }
                         }
                         Text(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Shadow" : name)
                             .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1).frame(maxWidth: 100)
                             .foregroundStyle(Theme.secondaryInk)
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -252,13 +279,21 @@ private struct PetSettings: View {
                                 Circle()
                                     .fill(p.swatchColor)
                                     .frame(width: 24, height: 24)
-                                    .overlay(
-                                        Circle().strokeBorder(palette == p ? Theme.accent : Theme.separator, lineWidth: palette == p ? 2.5 : 1)
-                                    )
+                                    .overlay(Circle().strokeBorder(Theme.separator))
+                                    .overlay {
+                                        if palette == p {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 15, weight: .bold))
+                                                .symbolRenderingMode(.palette)
+                                                .foregroundStyle(.black, .white)
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
                             }
                             .buttonStyle(.plain)
                             .help(p.displayName)
                             .accessibilityLabel(p.displayName)
+                            .accessibilityAddTraits(palette == p ? .isSelected : [])
                         }
                     }
                 }
@@ -269,7 +304,7 @@ private struct PetSettings: View {
                 .pickerStyle(.segmented).frame(maxWidth: 260)
                 .onChange(of: size) { _, _ in syncPet() }
 
-                Picker("Walk speed", selection: $speed) {
+                Picker("Speed", selection: $speed) {
                     ForEach(PetSpeed.allCases) { s in Text(s.displayName).tag(s) }
                 }
                 .pickerStyle(.segmented).frame(maxWidth: 260)
@@ -279,6 +314,7 @@ private struct PetSettings: View {
                     Text("Name").font(.system(size: 12.5))
                     TextField("Shadow", text: $name)
                         .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Pet name")
                         .frame(maxWidth: 200)
                         .onChange(of: name) { _, _ in syncPet() }
                 }
@@ -287,6 +323,7 @@ private struct PetSettings: View {
             .opacity(enabled ? 1 : 0.55)
         }
         .onReceive(previewTimer) { _ in
+            guard !reduceMotion else { return }
             previewFrame = (previewFrame + 1) % 4
         }
     }
@@ -302,23 +339,22 @@ private struct PrivacySettings: View {
             SettingsGroup(title: "What ShadowNotes does not do") {
                 fact("person.crop.circle.badge.xmark", "No account", "There is nothing to sign in to, and no subscription.")
                 fact("chart.bar.xaxis", "No telemetry", "ShadowNotes collects no analytics, crash reports or usage data, and shows no ads.")
-                fact("icloud.slash", "No cloud", "Your notes are not synced or uploaded anywhere by ShadowNotes.")
+                fact("icloud.slash", "No automatic cloud sync", "ShadowNotes saves your library locally. Other apps may sync files you link or backups you save in a cloud folder.")
             }
             SettingsGroup(title: "When ShadowNotes uses the network") {
                 fact("link", "Link cards, only when you ask", "Pasting a web address fetches nothing. A link card looks up the page title only when you click Get Title on that card.")
-                fact("sparkles", "Agents you connect", "An agent can read only the notebooks you share with it. What that agent then does with the text — including sending it to its own service — is up to that agent, not ShadowNotes.")
-                Text("Nothing else in ShadowNotes makes network requests.").settingsCaption()
+                fact("sparkles", "Agents you connect", "Agents can send shared content to online services. Even read-only access includes text extracted from shared attachments. Allowing downloads also shares copied file contents.")
             }
             SettingsGroup(title: "Permissions") {
                 fact("mic", "Microphone", "Asked for the first time you record a voice memo, and used only while you are recording.")
-                fact("folder", "Files", "ShadowNotes reads only the files you add or drop in. It does not ask for Full Disk Access.")
+                fact("folder", "Files", "ShadowNotes reads files you add, link or restore. It does not ask for Full Disk Access.")
             }
             SettingsGroup(title: "Where your data lives") {
                 Text(services.store.paths.root.path).font(.system(size: 11.5, design: .monospaced)).textSelection(.enabled)
-                Text("Everything is in this folder on your Mac. Back it up from Storage & Backups.").settingsCaption()
+                Text("This folder holds your library and copied attachments. Linked files remain in their original locations. Use Storage & Backups to make a ZIP. \(BackupGuidance.linkedOriginals)").settingsCaption()
             }
             SettingsGroup(title: "Agents") {
-                Text("To stop an agent, open Connected Agents, choose it, and click Revoke. Its token stops working immediately. Switching Connected Agents off stops every agent at once.")
+                Text("In Connected Agents, choose Revoke to end a connection or turn off access for all agents. This cannot recall content an agent has already read.")
                     .settingsCaption()
                 Button("Open Connected Agents") { SettingsView.select(.agents) }
             }
@@ -339,51 +375,15 @@ private struct PrivacySettings: View {
 
 // MARK: - Storage & Backups
 
-/// A long-running storage job shown with a progress bar.
-@MainActor
-private final class StorageJob: ObservableObject {
-    @Published var title: String?
-    @Published var progress: Double = 0
-    @Published var canCancel = false
-    let cancelFlag = SettingsFlag()
-    var isRunning: Bool { title != nil }
-
-    func run<T: Sendable>(_ title: String, cancellable: Bool = false,
-                          work: @escaping @Sendable (_ progress: @escaping @Sendable (Double) -> Void, _ cancelled: @escaping @Sendable () -> Bool) throws -> T,
-                          done: @escaping @MainActor (Result<T, Error>) -> Void) {
-        guard !isRunning else { return }
-        self.title = title; progress = 0; canCancel = cancellable; cancelFlag.value = false
-        let flag = cancelFlag
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report: @Sendable (Double) -> Void = { p in DispatchQueue.main.async { self?.progress = max(self?.progress ?? 0, min(1, p)) } }
-            let result = Result { try work(report, { flag.value }) }
-            DispatchQueue.main.async {
-                self?.title = nil
-                done(result)
-            }
-        }
-    }
-}
-
-final class SettingsFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored = false
-    var value: Bool {
-        get { lock.lock(); defer { lock.unlock() }; return stored }
-        set { lock.lock(); stored = newValue; lock.unlock() }
-    }
-}
-
 private struct StorageSettings: View {
     @EnvironmentObject private var services: AppServices
-    @StateObject private var job = StorageJob()
+    @ObservedObject var job: StorageJob
     @State private var usage: StorageUsage?
     @State private var trashCount = 0
-    @State private var result: String?
-    @State private var resultIsProblem = false
-    @State private var confirmEmptyTrash = false
+    @State private var confirmEmptyTrash: Store.TrashSnapshot?
     @State private var restoreURL: URL?
     @State private var collision: CollisionPolicy = .skip
+    @State private var showRecovery = false
 
     var body: some View {
         SettingsPane {
@@ -397,30 +397,24 @@ private struct StorageSettings: View {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 3) {
                         usageRow("Notes database", ByteFormat.string(usage.databaseBytes))
                         usageRow("Attached files", "\(ByteFormat.string(usage.objectBytes)) in \(usage.attachmentCount) file\(usage.attachmentCount == 1 ? "" : "s")")
-                        usageRow("Caches (safe to clear)", ByteFormat.string(usage.cacheBytes))
+                        usageRow("Caches and preview copies", ByteFormat.string(usage.cacheBytes))
                     }
                 } else {
                     Text("Measuring…").settingsCaption()
                 }
             }
 
-            if let title = job.title {
-                SettingsGroup(title: "Working") {
-                    HStack {
-                        ProgressView(value: job.progress).accessibilityLabel(title)
-                        if job.canCancel { Button("Cancel") { job.cancelFlag.value = true } }
-                    }
-                    Text(title).settingsCaption()
-                }
+            if job.isRunning {
+                SettingsGroup(title: "Working") { StorageProgressView(job: job) }
             }
-            if let result {
+            if let result = job.result, services.banner?.message != result.message {
                 HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: resultIsProblem ? "exclamationmark.triangle.fill" : "checkmark.circle")
-                        .foregroundStyle(resultIsProblem ? Theme.danger : Theme.success).accessibilityHidden(true)
-                    Text(result).font(.system(size: 12.5)).foregroundStyle(Theme.ink).textSelection(.enabled)
+                    Image(systemName: result.isError ? "exclamationmark.triangle.fill" : "checkmark.circle")
+                        .foregroundStyle(result.isError ? Theme.danger : Theme.success).accessibilityHidden(true)
+                    Text(result.message).font(.system(size: 12.5)).foregroundStyle(Theme.ink).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button { self.result = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Dismiss message")
+                    Button { job.result = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("Dismiss message")
                 }
                 .padding(12)
                 .background(RoundedRectangle(cornerRadius: Theme.cornerRadius).fill(Theme.list))
@@ -429,14 +423,21 @@ private struct StorageSettings: View {
 
             SettingsGroup(title: "Backups") {
                 HStack {
-                    Button("Back Up Everything…") { backUp() }
+                    BackupButton(services: services)
                     Button("Restore from Backup…") { chooseRestore() }
                 }
                 .disabled(job.isRunning)
-                Text("A backup is one .zip file with every notebook, note, board and copied attachment, plus a checksum for each file. Linked originals stay where they are and are listed in the backup. Agent connections and tokens are never included.")
-                    .settingsCaption()
-                Text("Restoring adds the backup’s contents to this workspace; nothing already here is removed. To restore into a brand-new, empty workspace instead, quit ShadowNotes, start it with the SHADOWNOTES_WORKSPACE environment variable set to a new folder, then restore there (see the Storage & Recovery guide).")
-                    .settingsCaption()
+                Text("The ZIP includes current notes and boards, Trash and copied attachments. \(BackupGuidance.linkedOriginals)").settingsCaption()
+                Text("Restore adds items to this library and skips matches by default. You can also keep both copies or replace matches.").settingsCaption()
+                DisclosureGroup("Storage & Recovery", isExpanded: $showRecovery) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Keep the ZIP private. It leaves out earlier versions, unfinished drafts, preferences and agent connections. Restore only backups you trust.")
+                        Text("To test a backup separately, open ShadowNotes on another Mac or in a separate macOS user account. Continue only if you see just the starter note. In Settings → Storage & Backups, choose Restore from Backup and select the ZIP. Check notes, boards and attachments. Relink originals as needed.")
+                        Text("If a database check fails, stop editing. Use Reveal in Finder above, quit ShadowNotes and copy the entire workspace folder somewhere safe. Keep your last good backup. Test it separately before replacing anything.")
+                        Text("If ShadowNotes can’t open your library, choose Restore into New Folder on the recovery screen. Opening that copy lasts for the current session.")
+                    }
+                    .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
             }
 
             SettingsGroup(title: "Maintenance") {
@@ -450,7 +451,9 @@ private struct StorageSettings: View {
                     Button("Free Unused Storage") { collectGarbage() }
                 }
                 .disabled(job.isRunning)
-                Text("Free Unused Storage removes attachment files that no note, board or earlier version has used for at least a week.")
+                Text("Clear Caches removes temporary previews, including any edits made to them in other apps. Save those edits elsewhere first.")
+                    .settingsCaption()
+                Text("Free Unused Storage can remove unused attachments seven days after the last note or board stops using them. Files needed by earlier versions are kept.")
                     .settingsCaption()
             }
 
@@ -459,7 +462,7 @@ private struct StorageSettings: View {
                     Text(trashCount == 0 ? "The Trash is empty." : "\(trashCount) item\(trashCount == 1 ? "" : "s") in the Trash.")
                         .font(.system(size: 12.5))
                     Spacer()
-                    Button("Empty Trash…", role: .destructive) { confirmEmptyTrash = true }.disabled(trashCount == 0 || job.isRunning)
+                    Button("Empty Trash…", role: .destructive) { requestEmptyTrash() }.disabled(trashCount == 0 || job.isRunning)
                 }
             }
         }
@@ -467,11 +470,12 @@ private struct StorageSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: Store.didChangeNotification, object: services.store).receive(on: DispatchQueue.main)) { _ in
             trashCount = services.store.counts().trash
         }
-        .alert("Permanently delete \(trashCount) item\(trashCount == 1 ? "" : "s")?", isPresented: $confirmEmptyTrash) {
-            Button("Delete Permanently", role: .destructive) { emptyTrash() }
+        .alert("Empty the Trash?", isPresented: Binding(get: { confirmEmptyTrash != nil },
+                set: { if !$0 { confirmEmptyTrash = nil } }), presenting: confirmEmptyTrash) { snapshot in
+            Button("Delete Permanently", role: .destructive) { emptyTrash(snapshot) }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Everything in the Trash will be deleted. This cannot be undone.")
+        } message: { snapshot in
+            Text("\(snapshot.count) item\(snapshot.count == 1 ? "" : "s") will be permanently deleted. This cannot be undone.")
         }
         .sheet(item: Binding(get: { restoreURL.map(RestoreTarget.init) }, set: { restoreURL = $0?.url })) { target in
             restoreSheet(target.url)
@@ -484,7 +488,15 @@ private struct StorageSettings: View {
         GridRow { Text(label).foregroundStyle(Theme.secondaryInk); Text(value).foregroundStyle(Theme.ink) }.font(.system(size: 12.5))
     }
 
-    private func show(_ message: String, problem: Bool = false) { result = message; resultIsProblem = problem }
+    private func show(_ message: String, problem: Bool = false) {
+        job.result = Banner(message: message, isError: problem)
+        if problem {
+            services.bannerAction = nil
+            services.banner = job.result
+        } else {
+            services.notice(message)
+        }
+    }
     private func describe(_ error: Error) -> String { (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
 
     private func refresh() {
@@ -496,32 +508,11 @@ private struct StorageSettings: View {
         }
     }
 
-    private func backUp() {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.zip]
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-        panel.nameFieldStringValue = "ShadowNotes Backup \(f.string(from: Date())).zip"
-        panel.message = "Choose where to save the backup."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        let store = services.store
-        job.run("Backing up…", work: { progress, _ in
-            try store.exportArchive(to: url, progress: progress)
-        }, done: { outcome in
-            switch outcome {
-            case .success(let m):
-                var text = "Backup saved: \(m.noteCount) note\(m.noteCount == 1 ? "" : "s"), \(m.boardCount) board\(m.boardCount == 1 ? "" : "s"), \(m.attachmentCount) attachment\(m.attachmentCount == 1 ? "" : "s")."
-                if !m.externalFiles.isEmpty { text += " \(m.externalFiles.count) linked file\(m.externalFiles.count == 1 ? " is" : "s are") referenced but not inside the backup." }
-                show(text)
-            case .failure(let e): show("The backup was not saved. \(describe(e))", problem: true)
-            }
-        })
-    }
-
     private func chooseRestore() {
         let panel = NSOpenPanel()
+        services.preparePanel(panel)
         panel.allowedContentTypes = [.zip]
-        panel.message = "Choose a ShadowNotes backup (.zip)."
+        panel.message = "Choose a trusted ShadowNotes backup (.zip)."
         panel.prompt = "Choose"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         collision = .skip
@@ -532,7 +523,7 @@ private struct StorageSettings: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Restore from Backup").font(.system(size: 18, weight: .semibold, design: .serif))
             Text(url.lastPathComponent).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondaryInk)
-            Text("The backup is checked first. Its contents are then added to this workspace; nothing here is removed.")
+            Text("ShadowNotes checks the backup before adding its contents. Choose how to handle items already in this workspace.")
                 .settingsCaption()
             Picker("If an item is already here", selection: $collision) {
                 Text("Keep what’s here, skip the backup’s copy").tag(CollisionPolicy.skip)
@@ -541,7 +532,7 @@ private struct StorageSettings: View {
             }
             .pickerStyle(.radioGroup)
             if collision == .replace {
-                Text("Before a note is replaced, its current text is saved as an earlier version you can restore.").settingsCaption()
+                Text("Replace uses the backup’s notebook, tags, favorites, pins and Trash status. Items can move into or out of Trash. Earlier note versions keep only the title and content. Changed boards and notes with different organization are copied to Recovered Drafts or kept in Trash. Choose Keep both to preserve your current items.").settingsCaption()
             }
             HStack {
                 Spacer()
@@ -553,7 +544,7 @@ private struct StorageSettings: View {
     }
 
     private func restore(_ url: URL, _ policy: CollisionPolicy) {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
+        guard services.prepareArchive() else { return }
         let store = services.store
         job.run("Checking and restoring…", work: { progress, _ in
             try store.importArchive(from: url, collisions: policy, progress: progress)
@@ -564,6 +555,8 @@ private struct StorageSettings: View {
                 if s.skipped > 0 { parts.append("\(s.skipped) already here and skipped.") }
                 if s.replaced > 0 { parts.append("\(s.replaced) replaced.") }
                 if s.duplicated > 0 { parts.append("\(s.duplicated) kept alongside the existing copy.") }
+                if s.preservedNotes > 0 { parts.append("Earlier notes kept in Recovered Drafts or Trash (\(s.preservedNotes)).") }
+                if s.preservedBoards > 0 { parts.append("Earlier boards kept in Recovered Drafts or Trash (\(s.preservedBoards)).") }
                 if !s.missingMedia.isEmpty {
                     let names = s.missingMedia.prefix(5).joined(separator: ", ")
                     parts.append("\(s.missingMedia.count) file\(s.missingMedia.count == 1 ? " was" : "s were") not in the backup and will show as missing: \(names)\(s.missingMedia.count > 5 ? "…" : "").")
@@ -581,14 +574,16 @@ private struct StorageSettings: View {
         let store = services.store
         job.run("Checking the database…", work: { _, _ in store.integrityProblem() }, done: { outcome in
             if case .success(let problem) = outcome {
-                if let problem { show("The database reported a problem: \(problem). Make a backup now, then see the Storage & Recovery guide.", problem: true) }
-                else { show("The database is healthy.") }
+                if let problem {
+                    showRecovery = true
+                    show("Stop editing and keep your last good backup. See Settings → Storage & Backups → Storage & Recovery. Database problem: \(problem)", problem: true)
+                } else { show("The database is healthy.") }
             }
         })
     }
 
     private func rebuildIndex() {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
+        guard services.flushForTransition() else { return }
         let store = services.store
         job.run("Rebuilding the search index…", cancellable: true, work: { progress, cancelled -> Bool in
             try store.rebuildSearchIndex(progress: progress, isCancelled: cancelled)
@@ -605,25 +600,47 @@ private struct StorageSettings: View {
     private func clearCaches() {
         let store = services.store
         services.thumbnails.purgeMemory()
-        job.run("Clearing caches…", work: { _, _ in store.purgeCaches() }, done: { _ in
-            show("Caches cleared. Thumbnails are recreated as you browse.")
+        job.run("Clearing caches…", work: { _, _ in try store.purgeCachesReportingFailures() }, done: { outcome in
+            switch outcome {
+            case .success: show("Caches cleared. Thumbnails are recreated as you browse.")
+            case .failure(let error): show(describe(error), problem: true)
+            }
             refresh()
         })
     }
 
     private func collectGarbage() {
         let store = services.store
-        job.run("Looking for unused files…", work: { _, _ in store.collectGarbage() }, done: { outcome in
-            if case .success(let bytes) = outcome {
-                show(bytes > 0 ? "Freed \(ByteFormat.string(bytes))." : "Nothing to free. Every stored file is still in use or was used in the last week.")
+        job.run("Looking for unused files…", work: { _, _ in store.collectGarbageReportingFailures() }, done: { outcome in
+            switch outcome {
+            case .success(let result):
+                let freed = result.freedBytes > 0 ? "Freed \(ByteFormat.string(result.freedBytes))." : ""
+                if result.failed {
+                    let warning = "Cleanup was incomplete. Check workspace permissions and try Free Unused Storage again."
+                    show(freed.isEmpty ? warning : "\(freed) \(warning)", problem: true)
+                } else {
+                    show(freed.isEmpty ? "No unused files were eligible for removal." : freed)
+                }
+            case .failure(let error): show(describe(error), problem: true)
             }
             refresh()
         })
     }
 
-    private func emptyTrash() {
-        NotificationCenter.default.post(name: .flushEditors, object: nil)
-        do { try services.store.emptyTrash(); show("Trash emptied.") } catch { show("The Trash could not be emptied. \(describe(error))", problem: true) }
+    private func requestEmptyTrash() {
+        do {
+            let snapshot = try services.store.trashSnapshot()
+            trashCount = snapshot.count
+            guard snapshot.count > 0 else { show("Trash is already empty."); return }
+            confirmEmptyTrash = snapshot
+        } catch { show(describe(error), problem: true) }
+    }
+
+    private func emptyTrash(_ snapshot: Store.TrashSnapshot) {
+        confirmEmptyTrash = nil
+        guard services.flushForTransition() else { return }
+        do { try services.store.emptyTrash(ifUnchanged: snapshot); show("Trash emptied.") }
+        catch { show(describe(error), problem: true) }
         refresh()
     }
 }

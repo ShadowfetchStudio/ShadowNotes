@@ -9,16 +9,24 @@ import ShadowNotesAgentService
 public struct NoteEditorView: View {
     @EnvironmentObject private var services: AppServices
     private let noteID: UUID
-    public init(noteID: UUID) { self.noteID = noteID }
+    @Binding private var writingRequest: UUID?
+    public init(noteID: UUID, writingRequest: Binding<UUID?> = .constant(nil)) {
+        self.noteID = noteID
+        _writingRequest = writingRequest
+    }
     public var body: some View {
-        NoteEditorContent(model: NoteEditorModel(noteID: noteID, services: services)).id(noteID)
+        NoteEditorContent(model: services.editor(for: noteID), writingRequest: $writingRequest).id(noteID)
     }
 }
 
 private struct NoteEditorContent: View {
     @StateObject private var model: NoteEditorModel
     @EnvironmentObject private var services: AppServices
-    init(model: @autoclosure @escaping () -> NoteEditorModel) { _model = StateObject(wrappedValue: model()) }
+    @Binding private var writingRequest: UUID?
+    init(model: @autoclosure @escaping () -> NoteEditorModel, writingRequest: Binding<UUID?>) {
+        _model = StateObject(wrappedValue: model())
+        _writingRequest = writingRequest
+    }
 
     var body: some View {
         Group {
@@ -26,18 +34,12 @@ private struct NoteEditorContent: View {
                 EmptyStateView(symbol: "doc.questionmark", title: "This note is no longer here", message: "It may have been deleted permanently.")
             } else {
                 VStack(spacing: 0) {
-                    FormatBar(model: model)
-                    Divider().overlay(Theme.separator)
                     if model.item?.trashedAt != nil {
-                        HStack(spacing: 10) {
-                            Image(systemName: "trash")
-                            Text("This note is in the Trash. Restore it to edit.")
-                            Spacer()
-                            Button("Restore") { services.store.restoreItems([model.noteID]) }
-                        }
-                        .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
-                        .padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
+                        TrashRestoreBar { services.changeItems([model.noteID], .restore) }
+                    } else {
+                        FormatBar(model: model)
                     }
+                    Divider().overlay(Theme.separator)
                     if case .failed(let message) = model.saveState {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.danger)
@@ -46,20 +48,44 @@ private struct NoteEditorContent: View {
                             Button("Try Again") { model.flush() }
                         }
                         .font(.system(size: 12.5)).padding(.horizontal, 16).padding(.vertical, 7).background(Theme.list)
-                        .accessibilityElement(children: .combine)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Save error")
                     }
                     EditorScrollView(model: model)
                 }
             }
         }
         .background(Theme.paper)
+        .focusedSceneValue(\.writingView, model.textView)
+        .focusedSceneValue(\.attachmentMenu, model.textView.attachmentMenuState)
         .onDisappear { model.flush(); model.isUnmounted = true }
         .onChange(of: model.item?.trashedAt) { _, trashed in model.textView.isEditable = trashed == nil }
         .onAppear { model.isUnmounted = false; model.textView.isEditable = model.item?.trashedAt == nil }
+        .onChange(of: writingRequest, initial: true) { _, target in
+            guard target == model.noteID else { return }
+            writingRequest = nil
+            model.textView.requestWritingFocus()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
-            guard let command = note.userInfo?["command"] as? String, model.textView.window?.isKeyWindow == true else { return }
+            guard model.textView.window?.isKeyWindow == true else { return }
+            guard let command = note.userInfo?["command"] as? String else { return }
             model.run(command)
         }
+    }
+}
+
+/// A read-only page needs a way back to editing in the same space as the tools.
+struct TrashRestoreBar: View {
+    let restore: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label("In Trash", systemImage: "trash").fontWeight(.medium)
+            Text("Restore to edit.").foregroundStyle(Theme.secondaryInk)
+            Spacer()
+            Button("Restore", action: restore).help("Restore from Trash")
+        }
+        .font(.callout).padding(.horizontal, 16).frame(minHeight: 40).background(Theme.list)
     }
 }
 
@@ -69,7 +95,8 @@ public extension Notification.Name {
 }
 
 public enum EditorCommand: String {
-    case attach, table, code, divider, exportPDF, exportMarkdown, exportText, print, find, focusTitle, link
+    case attach, media, table, code, divider, exportPDF, exportMarkdown, exportText, print
+    case find, replace, findNext, findPrevious, focusTitle, link, record, send, pageWidth, addTag
     public static func post(raw: String) { NotificationCenter.default.post(name: .editorCommand, object: nil, userInfo: ["command": raw]) }
     public static func setKind(_ kind: BlockKind) { post(raw: "kind:" + kind.rawValue) }
     public func post() { NotificationCenter.default.post(name: .editorCommand, object: nil, userInfo: ["command": rawValue]) }
@@ -87,6 +114,7 @@ extension NoteEditorModel {
         guard let command = EditorCommand(rawValue: raw) else { return }
         switch command {
         case .attach: guard canEdit else { return }; attachFiles()
+        case .media: guard canEdit else { return }; attachMedia()
         case .table: guard canEdit else { return }; insertTable()
         case .code: guard canEdit else { return }; insertCode()
         case .divider: guard canEdit else { return }; insertDivider()
@@ -94,12 +122,21 @@ extension NoteEditorModel {
         case .exportMarkdown: NoteExporter.exportText(self, format: .markdown)
         case .exportText: NoteExporter.exportText(self, format: .plainText)
         case .print: NoteExporter.print(self)
-        case .find:
+        case .find, .replace, .findNext, .findPrevious:
+            guard canEdit || command != .replace else { return }
+            let action: NSTextFinder.Action
+            switch command {
+            case .replace: action = .showReplaceInterface
+            case .findNext: action = .nextMatch
+            case .findPrevious: action = .previousMatch
+            default: action = .showFindInterface
+            }
             focusBody()
-            let item = NSMenuItem(); item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+            let item = NSMenuItem()
+            item.tag = Int(action.rawValue)
             textView.performFindPanelAction(item)
         case .focusTitle: guard canEdit else { return }; focusTitle()
-        case .link: break
+        case .link, .record, .send, .pageWidth, .addTag: break
         }
     }
 }
@@ -129,6 +166,7 @@ private struct EditorScrollView: NSViewRepresentable {
         // The header scrolls with the text, so it lives inside the text view; to assistive technology it is presented as
         // what it is to a reader: the title, details and tags that come before the note's text.
         header.setAccessibilityParent(scroll)
+        header.setAccessibilityLabel("Note details")
         return scroll
     }
 
@@ -160,17 +198,35 @@ private struct HeaderHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
+struct NoteTagDraft {
+    var isPresented = false
+    var text = ""
+    private var rejectedText: String?
+
+    // Submitting a TextField can also cause focus loss. Retry a failed
+    // submission only after a correction or another explicit submission.
+    @discardableResult
+    mutating func commit(onBlur: Bool, save: (inout String) -> Bool) -> Bool {
+        guard isPresented, !onBlur || text != rejectedText else { return false }
+        guard save(&text) else {
+            rejectedText = text
+            return false
+        }
+        self = NoteTagDraft()
+        return true
+    }
+}
+
 struct NoteHeaderView: View {
     @ObservedObject var model: NoteEditorModel
-    @State private var newTag = ""
-    @State private var addingTag = false
+    @State private var tagDraft = NoteTagDraft()
     @State private var titleHover = false
     @FocusState private var tagFocused: Bool
     @FocusState private var titleFocused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Untitled Note", text: $model.title, axis: .vertical)
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("Title", text: $model.title, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(Theme.titleFont)
                 .foregroundStyle(Theme.ink)
@@ -188,28 +244,73 @@ struct NoteHeaderView: View {
                 .onChange(of: model.titleFocusRequest) { _, _ in titleFocused = true }
                 .disabled(model.item?.trashedAt != nil)
                 .accessibilityLabel("Note title")
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if let item = model.item {
-                    Text(item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
-                    if let name = notebookName(item) { Text("·"); Label(name, systemImage: "book.closed").labelStyle(.titleAndIcon) }
+                    let timestamp = item.modifiedAt.formatted(date: .abbreviated, time: .shortened)
+                    let name = notebookName(item)
+                    ViewThatFits(in: .horizontal) {
+                        location(timestamp, notebook: name)
+                        location(ItemRow.dateText(item.modifiedAt), notebook: name)
+                    }
+                    .help(name.map { "\(timestamp) · \($0)" } ?? timestamp)
+                    .accessibilityLabel(name.map { "\(timestamp), \($0)" } ?? timestamp)
                     if item.provenance == .agent {
-                        Text("·")
                         Label(item.sourceName.map { "From \($0)" } ?? "From an agent", systemImage: "sparkles")
                             .help("This note was created from an agent suggestion you accepted.")
                     } else if item.provenance == .imported {
-                        Text("·")
                         Label("Imported", systemImage: "square.and.arrow.down")
+                    }
+                    if item.trashedAt == nil {
+                        Button { beginTag() } label: { Label("Add tag", systemImage: "tag") }
+                            .buttonStyle(.borderless).fixedSize()
+                            .help("Add a tag")
                     }
                 }
             }
-            .font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk).lineLimit(1)
-            tags
+            .font(.callout).foregroundStyle(Theme.tertiaryInk).lineLimit(1)
+            if let item = model.item {
+                if item.trashedAt == nil, tagDraft.isPresented {
+                    TextField("Tag name", text: $tagDraft.text)
+                        .textFieldStyle(.roundedBorder).controlSize(.small).frame(maxWidth: 200)
+                        .focused($tagFocused)
+                        .onAppear { tagFocused = true }
+                        .onSubmit {
+                            if tagDraft.commit(onBlur: false, save: model.commitTagEntry) { model.focusBody() }
+                            else { tagFocused = true }
+                        }
+                        .onExitCommand { tagDraft = NoteTagDraft(); model.focusBody() }
+                        .onChange(of: tagFocused) { _, focused in
+                            if !focused { tagDraft.commit(onBlur: true, save: model.commitTagEntry) }
+                        }
+                }
+                if !item.tags.isEmpty {
+                    NoteTags(tags: item.tags, canEdit: item.trashedAt == nil, remove: model.removeTag)
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .background(GeometryReader { Color.clear.preference(key: HeaderHeightKey.self, value: $0.size.height) })
         .onPreferenceChange(HeaderHeightKey.self) { height in model.textView.setHeaderContentHeight(height) }
+        .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
+            if model.item?.trashedAt == nil, model.textView.window?.isKeyWindow == true,
+               note.userInfo?["command"] as? String == EditorCommand.addTag.rawValue { beginTag() }
+        }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func location(_ date: String, notebook: String?) -> some View {
+        HStack(spacing: 10) {
+            Text(date).fixedSize()
+            if let notebook {
+                HStack(spacing: 4) {
+                    Image(systemName: "book.closed")
+                    Text(notebook).lineLimit(1).truncationMode(.tail)
+                }
+                .help(notebook)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private func notebookName(_ item: ItemSummary) -> String? {
@@ -217,47 +318,77 @@ struct NoteHeaderView: View {
         return model.services.store.notebook(id)?.name
     }
 
-    private var tags: some View {
-        let current = model.item?.tags ?? []
-        let canEdit = model.item?.trashedAt == nil
-        return FlowRow(spacing: 6) {
-            ForEach(current, id: \.self) { tag in
-                HStack(spacing: 3) {
-                    Text("#\(tag)")
-                    if canEdit {
-                        Button { model.setTags(current.filter { $0 != tag }) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
-                            .buttonStyle(.plain).accessibilityLabel("Remove tag \(tag)")
-                    }
+    private func beginTag() {
+        if tagDraft.isPresented { tagFocused = true }
+        else { tagDraft.isPresented = true }
+    }
+}
+
+/// Leave room for writing even when a research note has dozens of tags.
+private struct NoteTags: View {
+    let tags: [String]
+    let canEdit: Bool
+    let remove: (String) -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        if expanded || tags.count <= 3 {
+            FlowRow {
+                if tags.count > 3 {
+                    disclosure(remaining: 0)
                 }
-                .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(Theme.selection))
+                ForEach(tags, id: \.self) { tag in chip(tag) }
             }
-            if canEdit {
-                if addingTag {
-                    TextField("tag", text: $newTag)
-                        .textFieldStyle(.plain).font(.system(size: 11.5)).frame(width: 90)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Capsule().stroke(Theme.separator))
-                        .focused($tagFocused)
-                        .onSubmit { commitTag() }
-                        .onExitCommand { addingTag = false; newTag = "" }
-                        .onChange(of: tagFocused) { _, focused in if !focused { commitTag() } }
-                } else {
-                    Button { addingTag = true; DispatchQueue.main.async { tagFocused = true } } label: {
-                        Label("Add tag", systemImage: "plus").font(.system(size: 11.5))
-                    }
-                    .buttonStyle(.plain).foregroundStyle(Theme.tertiaryInk)
-                    .padding(.horizontal, 6).padding(.vertical, 3)
-                }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                preview(showing: 3)
+                preview(showing: 2)
+                preview(showing: 1)
             }
         }
     }
 
-    private func commitTag() {
-        let parts = newTag.split(whereSeparator: { $0 == "," || $0 == " " }).map(String.init)
-        if !parts.isEmpty { model.setTags((model.item?.tags ?? []) + parts) }
-        newTag = ""; addingTag = false
+    private func preview(showing count: Int) -> some View {
+        let remaining = tags.count - count
+        return HStack(spacing: 6) {
+            ForEach(tags.prefix(count), id: \.self) { tag in chip(tag) }
+            disclosure(remaining: remaining)
+        }
+    }
+
+    private func disclosure(remaining: Int) -> some View {
+        let open = remaining == 0
+        return Button { expanded.toggle() } label: {
+            HStack(spacing: 3) {
+                if open { Text("Show fewer tags") } else { Text("+\(remaining)") }
+                Image(systemName: open ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .font(.callout).foregroundStyle(Theme.accent)
+            .frame(minHeight: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .accessibilityLabel(open ? Text("Show fewer tags") : Text("Show \(remaining) more tags"))
+        .help(open ? Text("Show fewer tags") : Text("Show all \(tags.count) tags"))
+    }
+
+    private func chip(_ tag: String) -> some View {
+        HStack(spacing: 1) {
+            Text("#\(tag)").lineLimit(1).truncationMode(.middle).help("#\(tag)")
+            if canEdit {
+                Button { remove(tag) } label: {
+                    Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).fixedSize()
+                .accessibilityLabel("Remove tag \(tag)")
+                .help("Remove tag \(tag)")
+            }
+        }
+        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent)
+        .padding(.leading, 8).padding(.trailing, canEdit ? 3 : 8)
+        .frame(minHeight: 20)
+        .background(Capsule().fill(Theme.selection))
     }
 }
 
@@ -271,14 +402,15 @@ struct FlowRow: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let result = arrange(width: bounds.width, subviews: subviews)
         for (i, point) in result.points.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+            subviews[i].place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y),
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
         }
     }
     private func arrange(width: CGFloat, subviews: Subviews) -> (points: [CGPoint], width: CGFloat, height: CGFloat) {
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxX: CGFloat = 0
         var points: [CGPoint] = []
         for view in subviews {
-            let size = view.sizeThatFits(.unspecified)
+            let size = view.sizeThatFits(ProposedViewSize(width: width, height: nil))
             if x > 0, x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
             points.append(CGPoint(x: x, y: y))
             x += size.width + spacing
@@ -294,10 +426,16 @@ struct FlowRow: Layout {
 private struct FormatBar: View {
     @ObservedObject var model: NoteEditorModel
     @EnvironmentObject private var services: AppServices
-    @StateObject private var recorder = VoiceRecorder()
+    @ObservedObject private var recorder: VoiceRecorder
+
+    init(model: NoteEditorModel) {
+        self.model = model
+        recorder = model.voiceRecorder
+    }
     @State private var showLink = false
     @State private var linkText = ""
     @State private var showInfo = false
+    @State private var showChecklist = false
     @State private var showSend = false
     @State private var showRecorder = false
     @State private var expandedWidth = Preferences.expandedNoteWidth
@@ -312,110 +450,137 @@ private struct FormatBar: View {
     ]
 
     var body: some View {
-        HStack(spacing: 2) {
-            Menu {
-                ForEach(Self.styles, id: \.0) { kind, name, symbol in
-                    Button { tv.setKind(kind); model.focusBody() } label: { Label(name, systemImage: symbol) }
-                }
-            } label: {
-                Text(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text").font(.system(size: 12.5)).frame(width: 96, alignment: .leading)
+        HStack(spacing: 4) {
+            styleMenu
+            BarButton(symbol: "checklist", help: "Checklist (⇧⌘L)", active: currentKind == .task) {
+                tv.setKind(currentKind == .task ? .paragraph : .task)
+                model.focusBody()
             }
-            .menuStyle(.borderlessButton).fixedSize().help("Paragraph style")
-            .accessibilityLabel("Paragraph style")
-            .accessibilityValue(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text")
-
-            sep
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 2) {
-                    inline(.snBold, "bold", "Bold (⌘B)", "Bold")
-                    inline(.snItalic, "italic", "Italic (⌘I)", "Italic")
-                    inline(.snUnderline, "underline", "Underline (⌘U)", "Underline")
-                    inline(.snStrike, "strikethrough", "Strikethrough", "Strikethrough")
-                    inline(.snHighlight, "highlighter", "Highlight (⇧⌘H)", "Highlight")
-                    inline(.snCode, "chevron.left.forwardslash.chevron.right", "Inline code", "Code")
-                }.fixedSize()
-                Menu {
-                    Button("Bold") { tv.snToggleBold(nil) }
-                    Button("Italic") { tv.snToggleItalic(nil) }
-                    Button("Underline") { tv.snToggleUnderline(nil) }
-                    Button("Strikethrough") { tv.snToggleStrike(nil) }
-                    Button("Highlight") { tv.toggleInline(.snHighlight, actionName: "Highlight") }
-                    Button("Inline Code") { tv.snToggleCode(nil) }
-                } label: { Image(systemName: "textformat") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Text formatting")
+            BarButton(symbol: "link", help: "Add or edit link (⌘K)", active: linkActive, action: beginLink)
+                .popover(isPresented: $showLink, arrowEdge: .bottom) { linkPopover }
+            insertMenu
+            if recorder.isRecording {
+                BarButton(symbol: "record.circle.fill", help: "Voice memo recording", tint: Theme.danger) { showRecorder = true }
             }
-            BarButton(symbol: "link", help: "Add or edit link (⌘K)", active: { _ = model.selectionTick; return tv.currentLink() != nil }()) {
-                linkText = tv.currentLink() ?? ""; showLink = true
-            }
-            .popover(isPresented: $showLink, arrowEdge: .bottom) { linkPopover }
-
-            sep
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 2) {
-                    BarButton(symbol: "photo.on.rectangle.angled", help: "Insert graphics or 4K video…") { model.attachMedia() }
-                    BarButton(symbol: "paperclip", help: "Add any files or folders (⇧⌘K)") { model.attachFiles() }
-                    BarButton(symbol: "tablecells", help: "Insert table") { model.insertTable() }
-                    BarButton(symbol: "curlybraces", help: "Insert code block") { model.insertCode() }
-                    BarButton(symbol: "minus", help: "Insert divider") { model.insertDivider() }
-                }.fixedSize()
-                Menu {
-                    Button("Insert Graphics or 4K Video…") { model.attachMedia() }
-                    Button("Add Files…") { model.attachFiles() }
-                    Button("Insert Table") { model.insertTable() }
-                    Button("Insert Code Block") { model.insertCode() }
-                    Button("Insert Divider") { model.insertDivider() }
-                } label: { Image(systemName: "plus.circle") }
-                .menuStyle(.borderlessButton).fixedSize().help("Insert").accessibilityLabel("Insert")
-            }
-            BarButton(symbol: recorder.isRecording ? "record.circle.fill" : "mic", help: "Record a voice memo", tint: recorder.isRecording ? Theme.danger : nil) {
-                recorder.refreshPermission()
-                showRecorder = true
-            }
-            .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
-
-            Spacer(minLength: 8)
-            SaveStatusView(state: model.saveState).lineLimit(1).fixedSize()
-            BarButton(symbol: expandedWidth ? "arrow.right.and.line.vertical.and.arrow.left" : "arrow.left.and.line.vertical.and.arrow.right",
-                      help: expandedWidth ? "Standard page width" : "Expand page width for graphics and 4K video",
-                      active: expandedWidth) {
-                expandedWidth.toggle()
-                Preferences.expandedNoteWidth = expandedWidth
-                NotificationCenter.default.post(name: .noteWidthDidChange, object: nil)
-            }
-            BarButton(symbol: "sparkles", help: "Send to an agent…") { model.flush(); showSend = true }
-                .sheet(isPresented: $showSend) {
-                    SendToAgentSheet(title: model.title, itemID: model.noteID, kind: .note, content: { model.selectedPlainText() })
-                }
+            Spacer(minLength: 4)
+            SaveStatusView(state: model.saveState).lineLimit(1).frame(minWidth: 80, alignment: .trailing)
             BarButton(symbol: "info.circle", help: "Details, backlinks and history") { showInfo = true }
                 .popover(isPresented: $showInfo, arrowEdge: .bottom) { NoteInfoView(model: model) }
-            Menu {
-                Button("Export as PDF…") { NoteExporter.exportPDF(model) }
-                Button("Export as Markdown…") { NoteExporter.exportText(model, format: .markdown) }
-                Button("Export as Plain Text…") { NoteExporter.exportText(model, format: .plainText) }
-                Divider()
-                Button("Print…") { NoteExporter.print(model) }
-            } label: { Label("Export", systemImage: "square.and.arrow.up").labelStyle(.iconOnly).font(.system(size: 13)) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28)
-            .help("Export or print this note").accessibilityLabel("Export")
+            moreMenu
         }
-        .padding(.horizontal, 12).frame(height: 38)
+        .padding(.horizontal, 14).frame(height: 40)
         .background(Theme.paper)
         .disabled(model.item?.trashedAt != nil)
+        .sheet(isPresented: $showSend) {
+            SendToAgentSheet(title: model.title, itemID: model.noteID, kind: .note, content: { model.selectedPlainText() })
+        }
+        .sheet(isPresented: $showChecklist) { NoteChecklist(model: model) }
         .onReceive(NotificationCenter.default.publisher(for: .editorCommand)) { note in
-            guard model.item?.trashedAt == nil, note.userInfo?["command"] as? String == EditorCommand.link.rawValue, tv.window?.isKeyWindow == true else { return }
-            linkText = tv.currentLink() ?? ""; showLink = true
+            guard model.item?.trashedAt == nil, tv.window?.isKeyWindow == true,
+                  let raw = note.userInfo?["command"] as? String, let command = EditorCommand(rawValue: raw) else { return }
+            switch command {
+            case .link: beginLink()
+            case .record: beginRecording()
+            case .send: beginSend()
+            case .pageWidth: toggleWidth()
+            default: break
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .noteWidthDidChange)) { _ in
             expandedWidth = Preferences.expandedNoteWidth
         }
     }
 
-    private var sep: some View { Rectangle().fill(Theme.separator).frame(width: 1, height: 16).padding(.horizontal, 5) }
+    private var linkActive: Bool { _ = model.selectionTick; return tv.currentLink() != nil }
+    private func beginLink() { linkText = tv.currentLink() ?? ""; showLink = true }
+    private func beginRecording() { recorder.refreshPermission(); showRecorder = true }
+    private func beginSend() { if services.flushForTransition() { showSend = true } }
+    private func toggleWidth() {
+        expandedWidth.toggle()
+        Preferences.expandedNoteWidth = expandedWidth
+        NotificationCenter.default.post(name: .noteWidthDidChange, object: nil)
+    }
 
-    private func inline(_ key: NSAttributedString.Key, _ symbol: String, _ help: String, _ name: String) -> some View {
-        BarButton(symbol: symbol, help: help, active: { _ = model.selectionTick; return tv.isInlineActive(key) }()) {
-            tv.toggleInline(key, actionName: name); model.selectionTick &+= 1; model.focusBody()
+    private var styleMenu: some View {
+        Menu {
+            Section("Paragraph") {
+                Picker("Paragraph style", selection: Binding(get: { currentKind }, set: { kind in
+                    tv.setKind(kind)
+                    model.focusBody()
+                })) {
+                    ForEach(Self.styles, id: \.0) { kind, name, symbol in Label(name, systemImage: symbol).tag(kind) }
+                }.pickerStyle(.inline).labelsHidden()
+            }
+            Section("Selection") {
+                inline(.snBold, "bold", "Bold")
+                inline(.snItalic, "italic", "Italic")
+                inline(.snUnderline, "underline", "Underline")
+                inline(.snStrike, "strikethrough", "Strikethrough")
+                inline(.snHighlight, "highlighter", "Highlight")
+                inline(.snCode, "chevron.left.forwardslash.chevron.right", "Inline Code")
+            }
+        } label: {
+            Label("Format", systemImage: "textformat").labelStyle(.iconOnly).font(.system(size: 15))
         }
+        .menuStyle(.borderlessButton).fixedSize().frame(width: 42)
+        .help("Paragraph style and text formatting")
+        .accessibilityLabel("Format text")
+        .accessibilityValue(Self.styles.first { $0.0 == currentKind }?.1 ?? "Text")
+    }
+
+    private func inline(_ key: NSAttributedString.Key, _ symbol: String, _ name: String) -> some View {
+        Toggle(isOn: Binding(get: { _ = model.selectionTick; return tv.isInlineActive(key) }, set: { _ in
+            tv.toggleInline(key, actionName: name)
+            model.selectionTick &+= 1
+            model.focusBody()
+        })) { Label(name, systemImage: symbol) }
+    }
+
+    private var insertMenu: some View {
+        Menu {
+            Button { model.attachFiles() } label: { Label("Files or Folders…", systemImage: "paperclip") }
+            Button { model.attachMedia() } label: { Label("Images or Video…", systemImage: "photo.on.rectangle") }
+            Button { beginRecording() } label: { Label("Voice Memo…", systemImage: "mic") }
+            Divider()
+            Button { model.insertTable() } label: { Label("Table", systemImage: "tablecells") }
+            Button { model.insertCode() } label: { Label("Code Block", systemImage: "curlybraces") }
+            Button { model.insertDivider() } label: { Label("Divider", systemImage: "minus") }
+        } label: {
+            Label("Insert", systemImage: "paperclip").labelStyle(.iconOnly).font(.system(size: 14))
+        }
+        .menuStyle(.borderlessButton).fixedSize().frame(width: 38)
+        .help("Insert files, media or a table").accessibilityLabel("Insert")
+        .popover(isPresented: $showRecorder, arrowEdge: .bottom) { recorderPopover }
+        .onChange(of: recorder.interrupted) { _, file in
+            if let file { services.finishMemo(file, saved: false) }
+        }
+        .onChange(of: showRecorder) { _, presented in
+            if !presented && recorder.pendingPermission != nil { recorder.cancel() }
+        }
+        .onDisappear {
+            if recorder.isRecording { finishRecording() }
+            else if recorder.pendingPermission != nil { recorder.cancel() }
+        }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Button { toggleWidth() } label: {
+                Label(expandedWidth ? "Standard Page Width" : "Wide Page", systemImage: "arrow.left.and.right")
+            }
+            Button { EditorCommand.addTag.post() } label: { Label("Add Tag", systemImage: "tag") }
+            Button { showChecklist = true } label: { Label("Review Checklist…", systemImage: "checklist") }
+            if services.agentsEnabled {
+                Button { beginSend() } label: { Label("Send to an Agent…", systemImage: "sparkles") }
+            }
+            Divider()
+            Button("Export as PDF…") { NoteExporter.exportPDF(model) }
+            Button("Export as Markdown…") { NoteExporter.exportText(model, format: .markdown) }
+            Button("Export as Plain Text…") { NoteExporter.exportText(model, format: .plainText) }
+            Button("Print…") { NoteExporter.print(model) }
+        } label: { Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly).font(.system(size: 14)) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().frame(width: 28)
+        .help("Page width, tags, checklist, export and printing").accessibilityLabel("More note actions")
     }
 
     private var linkPopover: some View {
@@ -458,6 +623,9 @@ private struct FormatBar: View {
                 Button("Open System Settings") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) }
                 }
+            } else if recorder.pendingPermission != nil {
+                ProgressView("Waiting for microphone access…")
+                Button("Cancel") { recorder.cancel(); showRecorder = false }.keyboardShortcut(.cancelAction)
             } else if recorder.isRecording {
                 HStack(spacing: 8) {
                     Circle().fill(Theme.danger).frame(width: 10, height: 10)
@@ -485,20 +653,7 @@ private struct FormatBar: View {
     private func finishRecording() {
         showRecorder = false
         guard let url = recorder.stop() else { services.notice("Nothing was recorded."); return }
-        let anchor = tv.selectedRange().location
-        let targetNoteID = model.noteID
-        let services = self.services
-        Task { @MainActor [weak model] in
-            let attachments = await services.importFiles([url], mode: .copy)
-            try? FileManager.default.removeItem(at: url)
-            let blocks = attachments.map { ContentBlock(kind: .audio, attachmentID: $0.id) }
-            guard !blocks.isEmpty else { return }
-            if let model, !model.isUnmounted, model.textView.window != nil {
-                model.textView.insertBlocks(blocks, at: min(anchor, model.textView.textStorage?.length ?? 0), actionName: "Add Voice Memo")
-            } else {
-                NoteEditorModel.appendBlocksDirectly(blocks, to: targetNoteID, in: services)
-            }
-        }
+        model.addFiles([url], near: tv.importAnchor(), name: "Add Voice Memo", mode: .copy, memo: url)
     }
 }
 
@@ -529,6 +684,11 @@ struct BarButton: View {
 
 struct SaveStatusView: View {
     var state: SaveState
+    @EnvironmentObject private var services: AppServices
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.controlActiveState) private var activeState
+    @State private var changed = false
+
     var body: some View {
         Group {
             switch state {
@@ -542,6 +702,19 @@ struct SaveStatusView: View {
         .padding(.trailing, 6)
         .accessibilityLabel("Save status")
         .accessibilityValue(statusLabel)
+        .onChange(of: state) { _, value in
+            if value != .saved { changed = true }
+        }
+        .task(id: state) {
+            // Errors are announced by the persistent problem banner. Don't
+            // read "Editing" and "Saving" over the user's dictation or keys.
+            guard voiceOver, changed, state == .saved else { return }
+            do { try await Task.sleep(for: .seconds(1)) }
+            catch { return }
+            guard activeState == .key, services.banner == nil else { return }
+            changed = false
+            services.announce("Note saved.", .low)
+        }
     }
 
     private var statusLabel: String {
@@ -554,7 +727,64 @@ struct SaveStatusView: View {
     }
 }
 
+/// Native checkboxes expose the state and action of the text view's drawn marks.
+private struct NoteChecklist: View {
+    @ObservedObject var model: NoteEditorModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var tasks = [ContentBlock]()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Checklist").font(.headline)
+            if tasks.isEmpty {
+                Text("Choose Checklist in the formatting bar to add a task.").foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                List(tasks) { task in
+                    Toggle(task.plainText.isEmpty ? "Untitled task" : task.plainText, isOn: Binding(
+                        get: { task.checked },
+                        set: { value in
+                            model.textView.setTaskChecked(value, id: task.id)
+                            reload()
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                }
+                .accessibilityLabel("Tasks in this note")
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 380, height: 340)
+        .onAppear { reload() }
+        .onChange(of: model.item?.revision) { _, _ in reload() }
+    }
+
+    private func reload() {
+        tasks = model.textView.currentBlocks().filter { $0.kind == .task }
+    }
+}
+
 // MARK: - Info popover
+
+extension NoteEditorModel {
+    /// Restoring replaces the live page. Commit the text in every editor first,
+    /// including another window editing this same note.
+    func restoreEarlierVersion(_ revision: RevisionInfo) -> Bool {
+        guard revision.itemID == noteID, services.flushForTransition(),
+              !missing, item?.trashedAt == nil else { return false }
+        do {
+            try services.store.restoreRevision(revision.id)
+            return true
+        } catch {
+            services.report(error)
+            return false
+        }
+    }
+}
 
 private struct NoteInfoView: View {
     @ObservedObject var model: NoteEditorModel
@@ -566,37 +796,60 @@ private struct NoteInfoView: View {
         VStack(alignment: .leading, spacing: 12) {
             if let item = model.item {
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 4) {
-                    row("Words", "\(model.wordCount)")
+                    row("Words", model.wordCount.formatted())
                     row("Created", item.createdAt.formatted(date: .abbreviated, time: .shortened))
                     row("Edited", item.modifiedAt.formatted(date: .abbreviated, time: .shortened))
                 }
             }
             Divider()
             Text("Linked from").sectionLabelStyle()
-            if backlinks.isEmpty { Text("No other notes link here yet.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk) }
-            ForEach(backlinks) { link in
-                Button { model.flush(); services.openItem(link.id) } label: {
-                    Label(link.displayTitle, systemImage: link.kind == .board ? "rectangle.connected.to.line.below" : "doc.text").lineLimit(1)
-                }.buttonStyle(.link)
-            }
-            Divider()
-            Text("Earlier versions").sectionLabelStyle()
-            if revisions.isEmpty { Text("Versions appear here as you edit.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk) }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(revisions) { rev in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(rev.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 12))
-                                Text(rev.reason).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
+            if backlinks.isEmpty {
+                Text("No other notes link here yet.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(backlinks) { link in
+                            Button {
+                                guard services.flushForTransition() else { return }
+                                services.openItem(link.id)
+                            } label: {
+                                Label(link.displayTitle, systemImage: link.kind == .board ? "rectangle.connected.to.line.below" : "doc.text")
+                                    .lineLimit(1).frame(height: 24)
                             }
-                            Spacer()
-                            Button("Restore") { restore(rev) }.controlSize(.small)
-                                .help("Replace the note with this version. The current text is kept as a version too.")
+                            .buttonStyle(.link).help(link.displayTitle)
                         }
                     }
                 }
-            }.frame(maxHeight: 180)
+                .frame(height: CGFloat(min(4, backlinks.count)) * 24)
+                .accessibilityLabel("Notes and boards linking here")
+            }
+            Divider()
+            Text("Earlier versions").sectionLabelStyle()
+            if revisions.isEmpty {
+                Text("Versions appear here as you edit.").font(.system(size: 12)).foregroundStyle(Theme.tertiaryInk)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(revisions) { rev in
+                            let timestamp = rev.createdAt.formatted(date: .abbreviated, time: .shortened)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(timestamp).font(.system(size: 12))
+                                    Text(rev.reason).font(.system(size: 10.5)).foregroundStyle(Theme.tertiaryInk)
+                                }
+                                Spacer()
+                                Button("Restore") {
+                                    if model.restoreEarlierVersion(rev) { reload() }
+                                }
+                                .controlSize(.small)
+                                .accessibilityLabel("Restore version \(rev.revision) from \(timestamp)")
+                                .help("Replace the note with this version. The current text is kept as a version too.")
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 180)
+            }
         }
         .padding(16).frame(width: 300)
         .onAppear { reload() }
@@ -608,10 +861,6 @@ private struct NoteInfoView: View {
     private func reload() {
         revisions = services.store.revisions(of: model.noteID)
         backlinks = services.store.backlinks(to: model.noteID)
-    }
-    private func restore(_ rev: RevisionInfo) {
-        model.flush()
-        do { _ = try services.store.restoreRevision(rev.id); reload() } catch { services.report(error) }
     }
 }
 
@@ -629,6 +878,7 @@ public struct SendToAgentSheet: View {
     @State private var custom = ""
     @State private var clientID: UUID?
     @State private var text = ""
+    @State private var copyFailure: String?
 
     public init(title: String, itemID: UUID?, kind: ItemKind, content: @escaping () -> String) {
         self.title = title; self.itemID = itemID; self.kind = kind; self.content = content
@@ -639,7 +889,7 @@ public struct SendToAgentSheet: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Send to an Agent").font(.system(size: 18, weight: .semibold, design: .serif))
-            Text("ShadowNotes prepares the text below and copies it. Paste it into your agent. Nothing leaves this Mac until you paste it.")
+            Text("Review the text below, then copy it to the clipboard and paste it into your agent. ShadowNotes doesn’t send the packet to an agent.")
                 .font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Picker("Ask it to", selection: $action) { ForEach(ContextPacket.Action.allCases) { Text($0.label).tag($0) } }.frame(maxWidth: 280)
@@ -654,14 +904,20 @@ public struct SendToAgentSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading).padding(10)
             }
             .frame(height: 220).background(RoundedRectangle(cornerRadius: 8).fill(Theme.codeBackground))
+            if let copyFailure {
+                Label(copyFailure, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(Theme.danger).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Text("\(text.count) characters").font(.system(size: 11.5)).foregroundStyle(Theme.tertiaryInk)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Copy Packet") {
-                    NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string)
-                    services.notice("Copied. Paste it into your agent.")
-                    dismiss()
+                Button(copyFailure == nil ? "Copy Packet" : "Retry Copy") {
+                    copyFailure = Self.copyPacket(text, services: services, write: { packet in
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        return pasteboard.setString(packet, forType: .string)
+                    }, dismiss: { dismiss() })
                 }.keyboardShortcut(.defaultAction)
             }
         }
@@ -670,6 +926,19 @@ public struct SendToAgentSheet: View {
         .onChange(of: action) { _, _ in rebuild() }
         .onChange(of: custom) { _, _ in rebuild() }
         .onChange(of: clientID) { _, _ in rebuild() }
+    }
+
+    @MainActor
+    static func copyPacket(_ packet: String, services: AppServices, write: (String) -> Bool,
+                           dismiss: () -> Void) -> String? {
+        guard write(packet) else {
+            let message = "Couldn’t copy the packet. Retry or select and copy the preview text."
+            services.announce(message, .high)
+            return message
+        }
+        services.notice("Copied. Paste it into your agent.")
+        dismiss()
+        return nil
     }
 
     private func rebuild() {
@@ -685,18 +954,14 @@ public struct SendToAgentSheet: View {
 @MainActor
 enum NoteExporter {
     static func exportText(_ model: NoteEditorModel, format: Store.TextExportFormat) {
-        model.flush()
+        guard model.services.flushForTransition() else { return }
         let panel = NSOpenPanel()
+        model.services.preparePanel(panel)
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true
         panel.prompt = "Export"
-        panel.message = format == .markdown ? "Choose a folder. The note is saved as Markdown with its attachments beside it." : "Choose a folder for the text file."
+        panel.message = format.fidelityNotice
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        do {
-            let urls = try model.services.store.exportNotes([model.noteID], to: dir, format: format)
-            model.services.notice("Exported “\(model.item?.displayTitle ?? "note")”.", actionTitle: "Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting(urls.isEmpty ? [dir] : urls)
-            }
-        } catch { model.services.report(error) }
+        model.services.exportItems([model.noteID], to: dir, format: format)
     }
 
     static func printView(_ model: NoteEditorModel) -> NSTextView {
@@ -721,26 +986,41 @@ enum NoteExporter {
     }
 
     static func exportPDF(_ model: NoteEditorModel) {
+        guard model.services.flushForTransition() else { return }
         let panel = NSSavePanel()
+        model.services.preparePanel(panel)
         panel.allowedContentTypes = [.pdf]
+        panel.message = "PDF keeps a print layout. Images appear inline. Other attachments appear by name and aren’t embedded."
         panel.nameFieldStringValue = Validation.sanitizeFilename((model.item?.displayTitle ?? "Note") + ".pdf")
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if writePDF(model, to: url) {
-            model.services.notice("Saved PDF.", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        } else { model.services.notice("The PDF couldn’t be saved there.") }
+        writePDF(model, to: url)
     }
 
     @discardableResult
     static func writePDF(_ model: NoteEditorModel, to url: URL) -> Bool {
-        let info = printInfo()
-        info.jobDisposition = .save
-        info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
-        let op = NSPrintOperation(view: printView(model), printInfo: info)
-        op.showsPrintPanel = false; op.showsProgressPanel = false
-        return op.run()
+        do {
+            try SingleFileExport.checkDestination(url, outside: model.services.store.paths)
+            try SingleFileExport.write(to: url) { staged in
+                let info = printInfo()
+                info.jobDisposition = .save
+                info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = staged
+                let op = NSPrintOperation(view: printView(model), printInfo: info)
+                op.showsPrintPanel = false
+                op.showsProgressPanel = false
+                guard op.run(), let pdf = CGPDFDocument(staged as CFURL), pdf.numberOfPages > 0 else {
+                    throw StorageError("pdf_failed", "No readable PDF was produced.")
+                }
+            }
+            model.services.notice("Saved PDF.", actionTitle: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            return true
+        } catch {
+            model.services.report(StorageError("pdf_failed", "The PDF couldn’t be saved. \(error.localizedDescription)"))
+            return false
+        }
     }
 
     static func print(_ model: NoteEditorModel) {
+        guard model.services.flushForTransition() else { return }
         let op = NSPrintOperation(view: printView(model), printInfo: printInfo())
         op.jobTitle = model.item?.displayTitle ?? "Note"
         if let window = model.textView.window { op.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil) } else { op.run() }
@@ -784,12 +1064,14 @@ enum NotePrintRenderer {
             line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
             out.append(line)
         }
-        let body = NSFont.systemFont(ofSize: 11.5)
+        // NSPrintOperation's system UI font fallback can leave invalid Arabic
+        // mappings when text is selected in the PDF. Use a named print face.
+        let body = NSFont(name: "Helvetica Neue", size: 11.5) ?? NSFont.systemFont(ofSize: 11.5)
         let serif: (CGFloat) -> NSFont = { Theme.Font.serif($0) }
         add(title.isEmpty ? "Untitled" : title, font: serif(24), para: style(after: 14))
-        var number = 0
+        var numbering = Markdown.ListNumbering()
         for block in blocks {
-            if block.kind != .numbered { number = 0 }
+            let number = numbering.next(block)
             let indent = CGFloat(block.indent) * 16
             switch block.kind {
             case .paragraph: runs(block, base: body, para: style())
@@ -797,7 +1079,7 @@ enum NotePrintRenderer {
             case .heading2: runs(block, base: serif(16), para: style(before: 8))
             case .heading3: runs(block, base: .boldSystemFont(ofSize: 12.5), para: style(before: 6))
             case .bullet: runs(block, base: body, para: style(indent: indent + 16, first: indent, after: 3), prefix: "•\t")
-            case .numbered: number += 1; runs(block, base: body, para: style(indent: indent + 20, first: indent, after: 3), prefix: "\(number).\t")
+            case .numbered: runs(block, base: body, para: style(indent: indent + 20, first: indent, after: 3), prefix: "\(number).\t")
             case .task: runs(block, base: body, para: style(indent: indent + 18, first: indent, after: 3), prefix: block.checked ? "☑\t" : "☐\t")
             case .quote: runs(block, base: body, para: style(indent: 16), color: soft)
             case .divider: add("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯", font: body, color: NSColor(white: 0.7, alpha: 1), para: style())
@@ -810,11 +1092,12 @@ enum NotePrintRenderer {
             case .link:
                 add((block.linkTitle.isEmpty ? "" : block.linkTitle + " — ") + block.url, font: body, color: soft, para: style())
             case .image, .video, .audio, .pdf, .file:
-                guard let a = block.attachmentID.flatMap({ store.attachment($0) }) else { continue }
-                if block.kind == .image, let url = store.resolve(a).url, let image = NSImage(contentsOf: url), image.size.width > 0 {
+                let attachmentRecord = block.attachmentID.flatMap { store.attachment($0) }
+                if block.kind == .image, let a = attachmentRecord, let url = store.resolve(a).url,
+                   let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 {
                     let fraction = CGFloat(block.widthFraction)
-                    let width = min(pageWidth * max(0.2, min(1, fraction)), image.size.width)
-                    let size = NSSize(width: width, height: min(620, width * image.size.height / image.size.width))
+                    let scale = min(1, pageWidth * max(0.2, min(1, fraction)) / image.size.width, 620 / image.size.height)
+                    let size = NSSize(width: scale * image.size.width, height: scale * image.size.height)
                     let attachment = NSTextAttachment()
                     let scaled = NSImage(size: size, flipped: false) { rect in image.draw(in: rect); return true }
                     attachment.image = scaled
@@ -823,8 +1106,11 @@ enum NotePrintRenderer {
                     s.append(NSAttributedString(string: "\n"))
                     s.addAttribute(.paragraphStyle, value: style(before: 4, after: 4), range: NSRange(location: 0, length: s.length))
                     out.append(s)
-                } else {
+                } else if let a = attachmentRecord, block.kind != .image {
                     add("[\(block.kind.rawValue.capitalized): \(a.filename)]", font: body, color: soft, para: style())
+                } else {
+                    add("[\(block.kind.rawValue.capitalized) unavailable]", font: body, color: soft, para: style())
+                    if !block.altText.isEmpty { add(block.altText, font: body, color: soft, para: style()) }
                 }
                 if !block.caption.isEmpty { add(block.caption, font: .systemFont(ofSize: 10), color: soft, para: style(after: 8)) }
             }

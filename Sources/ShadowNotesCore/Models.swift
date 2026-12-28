@@ -461,22 +461,29 @@ public struct SearchQuery: Codable, Hashable, Sendable {
     public var inboxOnly: Bool
     public var tag: String?
     public var modifiedAfter: Date?
+    /// Only newly saved rolling searches set this. Keep modifiedAfter as
+    /// the saved cutoff for readers that predate rolling Smart Collections.
+    public var modifiedWithinDays: Int?
     public var modifiedBefore: Date?
     public var hasMedia: Bool?
     public var favoritesOnly: Bool
+    /// Absent in smart collections saved before a pinned scope was available.
+    public var pinnedOnly: Bool?
     public var limit: Int
     public var offset: Int
 
     public init(text: String = "", kind: ItemKind? = nil, notebookID: UUID? = nil, inboxOnly: Bool = false,
                 tag: String? = nil, modifiedAfter: Date? = nil, modifiedBefore: Date? = nil,
-                hasMedia: Bool? = nil, favoritesOnly: Bool = false, limit: Int = 50, offset: Int = 0) {
+                hasMedia: Bool? = nil, favoritesOnly: Bool = false, pinnedOnly: Bool? = nil, limit: Int = 50, offset: Int = 0) {
         self.text = text; self.kind = kind; self.notebookID = notebookID; self.inboxOnly = inboxOnly; self.tag = tag
         self.modifiedAfter = modifiedAfter; self.modifiedBefore = modifiedBefore; self.hasMedia = hasMedia
         self.favoritesOnly = favoritesOnly; self.limit = limit; self.offset = offset
+        self.pinnedOnly = pinnedOnly
     }
 
     public var hasFilters: Bool {
-        kind != nil || notebookID != nil || inboxOnly || tag != nil || modifiedAfter != nil || modifiedBefore != nil || hasMedia != nil || favoritesOnly
+        kind != nil || notebookID != nil || inboxOnly || tag != nil || modifiedAfter != nil || modifiedWithinDays != nil
+            || modifiedBefore != nil || hasMedia != nil || favoritesOnly || pinnedOnly == true
     }
 }
 

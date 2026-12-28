@@ -1,3 +1,11 @@
+# Unreleased · Native notebook review
+
+- Open straight into writing, return to the last item and capture from another app. Added keyboard routes to the item list, Trash, media and board editing.
+- Keep rich text, nested lists, marked input, attachment order and undo history associated with the active note. Preserve original files when a copy, import or export fails.
+- Preserve drafts and changed boards on conflicts or replacement. Protect against mixed backups, stale approvals and interrupted storage jobs.
+- Keep search results tied to the current query and scope. Remove image recognition text on opt-out. Require explicit sharing of child notebooks.
+- Added isolated migration, media, accessibility, connector, recovery, packaging and review checks. See [acceptance status](Docs/NativeReview.md). No public release.
+
 # v1.1.0 (Build 4)
 
 ### Broad Picture Format Support & Customizable Desktop Sprite Pet

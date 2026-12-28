@@ -1,3 +1,5 @@
+> For the current native notebook investigation see [Native review](NativeReview.md) and [acceptance checks](ManualChecks.md). Earlier results below belong to their original builds.
+
 # ShadowNotes · ShadowCode Product Excellence Score
 
 **Hypothesis** — Capturing, organizing and recovering local notes should take fewer interruptions.

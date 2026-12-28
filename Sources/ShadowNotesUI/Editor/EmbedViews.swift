@@ -27,6 +27,7 @@ final class EmbedModel: ObservableObject {
     deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
     func update(_ actionName: String, _ mutate: (inout ContentBlock) -> Void) {
+        guard textView?.isEditable == true else { return }
         var copy = block
         mutate(&copy)
         guard copy != block else { return }
@@ -73,8 +74,8 @@ struct EmbedMenuItems: View {
         if let a = model.attachment {
             if canEdit, model.block.kind == .image || model.block.kind == .video {
                 Menu("Size") {
-                    ForEach([("Small", 0.4), ("Medium", 0.6), ("Large", 0.8), ("Full Width", 1.0)], id: \.0) { label, value in
-                        Button(label) { model.update("Resize") { $0.widthFraction = value } }
+                    ForEach(AttachmentSize.allCases) { size in
+                        Button(size.rawValue) { model.update("Resize") { $0.widthFraction = size.fraction } }
                     }
                 }
             }
@@ -82,7 +83,7 @@ struct EmbedMenuItems: View {
             if a.category != .other { Button("Open in Default App") { model.services.openExternally(a) } }
             Button("Show in Finder") { model.services.reveal(a) }
             Button("Export a Copy…") { model.services.export(a) }
-            if a.storage == .linked {
+            if canEdit, a.storage == .linked {
                 Divider()
                 Button("Relink…") { model.services.relink(a) }
                 Button("Copy into Notebook") { model.services.convertLinkedToCopied(a) }
@@ -115,19 +116,24 @@ struct CaptionRow: View {
         HStack(spacing: 8) {
             TextField("Add a caption", text: $caption)
                 .textFieldStyle(.plain).font(.system(size: 12.5)).foregroundStyle(Theme.secondaryInk)
+                .disabled(model.textView?.isEditable != true)
                 .onSubmit { commit() }
                 .onChange(of: caption) { _, new in if new != model.block.caption { model.update("Edit Caption") { $0.caption = new } } }
             if model.attachment?.storage == .linked { StatusPill(symbol: "link", text: "Linked") }
             if model.block.kind == .image {
-                Button { alt = model.block.altText; showAlt = true } label: { Text("Alt").font(.system(size: 10.5, weight: .semibold)) }
-                    .buttonStyle(.borderless).help("Describe this image for VoiceOver").accessibilityLabel("Image description")
-                    .popover(isPresented: $showAlt) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Description for VoiceOver").font(.headline)
-                            TextField("What does this image show?", text: $alt, axis: .vertical).lineLimit(3...6).frame(width: 280)
-                            HStack { Spacer(); Button("Done") { model.update("Edit Description") { $0.altText = alt }; showAlt = false }.keyboardShortcut(.defaultAction) }
-                        }.padding(14)
-                    }
+                Button { alt = model.block.altText; showAlt = true } label: {
+                    Text("Alt").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.secondaryInk)
+                        .frame(minWidth: 24, minHeight: 24).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("Describe this image for VoiceOver").accessibilityLabel("Image description")
+                .disabled(model.textView?.isEditable != true)
+                .popover(isPresented: $showAlt) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Description for VoiceOver").font(.headline)
+                        TextField("What does this image show?", text: $alt, axis: .vertical).lineLimit(3...6).frame(width: 280)
+                        HStack { Spacer(); Button("Done") { model.update("Edit Description") { $0.altText = alt }; showAlt = false }.keyboardShortcut(.defaultAction) }
+                    }.padding(14)
+                }
             }
             EmbedMoreButton(model: model)
         }
@@ -139,20 +145,42 @@ struct CaptionRow: View {
     private func commit() { model.update("Edit Caption") { $0.caption = caption } }
 }
 
+enum AttachmentProblem: Equatable {
+    case removed, missingOriginal, missingCopy, previewUnavailable
+
+    init(attachment: Attachment?, hasFile: Bool) {
+        guard let attachment else { self = .removed; return }
+        if hasFile { self = .previewUnavailable }
+        else { self = attachment.storage == .linked ? .missingOriginal : .missingCopy }
+    }
+
+    var message: String {
+        switch self {
+        case .removed: return "This attachment is no longer in the notebook."
+        case .missingOriginal: return "The linked original isn’t available. Reconnect its drive or choose Relink."
+        case .missingCopy: return "The stored copy is missing. Restore it from a backup."
+        case .previewUnavailable: return "This Mac can’t preview the file. Check its format or open it in another app."
+        }
+    }
+}
+
 struct MissingFileView: View {
     @ObservedObject var model: EmbedModel
     var body: some View {
         let a = model.attachment
+        let located = a.flatMap { model.services.store.resolve($0).url } != nil
+        let problem = AttachmentProblem(attachment: a, hasFile: located)
         HStack(spacing: 12) {
-            Image(systemName: "questionmark.folder").font(.system(size: 24)).foregroundStyle(Theme.tertiaryInk)
+            Image(systemName: located ? "eye.slash" : "questionmark.folder").font(.system(size: 24)).foregroundStyle(Theme.tertiaryInk)
             VStack(alignment: .leading, spacing: 2) {
-                Text(a?.filename ?? "Missing file").font(.system(size: 13, weight: .medium))
-                Text(a?.storage == .linked ? "The original file was moved or deleted. Relink to point to it again."
-                     : (a == nil ? "This file is no longer part of the notebook." : "The stored copy could not be found. Restore it from a backup."))
+                Text(a?.filename ?? "Missing file").font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Text(problem.message)
                     .font(.system(size: 12)).foregroundStyle(Theme.secondaryInk)
             }
             Spacer()
-            if let a, a.storage == .linked { Button("Relink…") { model.services.relink(a) } }
+            if let a, !located, a.storage == .linked, model.textView?.isEditable == true {
+                Button("Relink…") { model.services.relink(a) }
+            }
             EmbedMoreButton(model: model)
         }
         .padding(12)
@@ -163,29 +191,43 @@ struct MissingFileView: View {
 
 // MARK: - Media Hover Bar & Badges
 
-private struct MediaHoverToolbar: View {
+struct MediaControlAppearance {
+    let opaque: Bool
+    init(reduceTransparency: Bool, contrast: ColorSchemeContrast) {
+        opaque = reduceTransparency || contrast == .increased
+    }
+    var playButtonOpacity: Double { opaque ? 1 : 0.68 }
+}
+
+struct MediaHoverToolbar: View {
     @ObservedObject var model: EmbedModel
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     let attachmentID: UUID
     private var canEdit: Bool { model.textView?.isEditable ?? true }
 
-    private static let presets: [(String, Double)] = [("S", 0.4), ("M", 0.65), ("L", 0.85), ("Full", 1.0)]
-
     var body: some View {
+        bar(appearance: MediaControlAppearance(reduceTransparency: reduceTransparency, contrast: contrast))
+    }
+
+    func bar(appearance: MediaControlAppearance) -> some View {
         HStack(spacing: 2) {
             if canEdit {
-                ForEach(Self.presets, id: \.0) { label, value in
-                    let active = abs(model.block.widthFraction - value) < 0.08
+                ForEach(AttachmentSize.allCases) { size in
+                    let active = size.matches(model.block.widthFraction)
                     Button {
-                        model.update("Resize") { $0.widthFraction = value }
+                        model.update("Resize") { $0.widthFraction = size.fraction }
                     } label: {
-                        Text(label)
+                        Text(size.abbreviation)
                             .font(.system(size: 10.5, weight: active ? .semibold : .medium))
                             .foregroundStyle(active ? Theme.accent : Theme.ink)
                             .padding(.horizontal, 6).padding(.vertical, 3)
                             .background(Capsule().fill(active ? Theme.selection : .clear))
                     }
                     .buttonStyle(.plain)
-                    .help("Set width to \(label)")
+                    .help("Set width to \(size.rawValue)")
+                    .accessibilityLabel("Attachment size, \(size.rawValue)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
                 Divider().frame(height: 12).padding(.horizontal, 2)
             }
@@ -202,7 +244,13 @@ private struct MediaHoverToolbar: View {
             .accessibilityLabel("Open in full preview")
         }
         .padding(.horizontal, 6).padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background {
+            if appearance.opaque {
+                Capsule().fill(Theme.card)
+            } else {
+                Capsule().fill(.regularMaterial)
+            }
+        }
         .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
     }
@@ -286,9 +334,13 @@ struct ImageEmbed: View {
     }
 
     private func load() async {
+        image = nil
         guard let a = model.attachment, model.services.store.resolve(a).url != nil else { missing = true; image = nil; return }
         missing = false
-        if let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 2400) { image = thumb } else { missing = true }
+        let thumb = await model.services.thumbnails.thumbnail(for: a, maxPixel: 2400)
+        guard !Task.isCancelled else { return }
+        image = thumb
+        missing = thumb == nil
     }
 }
 
@@ -297,12 +349,14 @@ struct ImageEmbed: View {
 /// Hosts AVPlayerView. The player is created only when the user presses play; nothing ever autoplays.
 struct PlayerEmbed: View {
     @ObservedObject var model: EmbedModel
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var player: AVPlayer?
     @State private var poster: NSImage?
-    @State private var state: LoadState = .idle
+    @State private var state: LoadState = .loading
     @State private var fileRev = 0
     @State private var hovering = false
-    enum LoadState { case idle, unplayable, missing }
+    enum LoadState { case loading, idle, unplayable, missing }
 
     private var videoBadgeText: String? {
         guard let a = model.attachment else { return nil }
@@ -318,6 +372,7 @@ struct PlayerEmbed: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous).fill(isVideo ? Color.black : Theme.codeBackground)
                     switch state {
+                    case .loading: ProgressView().controlSize(.small).accessibilityLabel("Checking media")
                     case .missing: MissingFileView(model: model)
                     case .unplayable:
                         let layout = isVideo ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 10))
@@ -331,6 +386,9 @@ struct PlayerEmbed: View {
                         if let player {
                             PlayerViewRepresentable(player: player, isVideo: isVideo)
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .accessibilityElement(children: .contain)
+                                .accessibilityLabel(isVideo ? "Video player" : "Audio player")
+                                .accessibilityValue(model.attachment?.filename ?? "")
                         } else {
                             if let poster, isVideo {
                                 Image(nsImage: poster).resizable().aspectRatio(contentMode: .fit)
@@ -340,7 +398,7 @@ struct PlayerEmbed: View {
                                 if isVideo {
                                     ZStack {
                                         Circle()
-                                            .fill(.ultraThinMaterial)
+                                            .fill(Color.black.opacity(MediaControlAppearance(reduceTransparency: reduceTransparency, contrast: contrast).playButtonOpacity))
                                             .frame(width: 62, height: 62)
                                             .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
                                             .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
@@ -407,15 +465,22 @@ struct PlayerEmbed: View {
             }
         }
         .task(id: "\(model.block.attachmentID?.uuidString ?? "")-\(fileRev)") { await prepare() }
-        .onDisappear { player?.pause() }
+        .onDisappear { player?.pause(); player = nil }
     }
 
     private func prepare() async {
+        poster = nil
+        state = .loading
         guard let a = model.attachment, let url = model.services.store.resolve(a).url else { state = .missing; return }
         let info = await MediaInspector.inspect(a, at: url)
+        guard !Task.isCancelled else { return }
         if !info.isPlayable { state = .unplayable; return }
         state = .idle
-        if a.category == .video { poster = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1920) }
+        if a.category == .video {
+            let image = await model.services.thumbnails.thumbnail(for: a, maxPixel: 1920)
+            guard !Task.isCancelled else { return }
+            poster = image
+        }
     }
 
     private func start() {
@@ -479,7 +544,7 @@ struct PDFEmbed: View {
             if next != fileRev { fileRev = next }
         }
         .task(id: "\(model.block.attachmentID?.uuidString ?? "")-\(fileRev)") {
-            guard let a = model.attachment, let url = model.services.store.resolve(a).url else { controller.failed = true; return }
+            guard let a = model.attachment, let url = model.services.store.resolve(a).url else { controller.clear(); return }
             controller.load(url)
         }
     }
@@ -493,9 +558,17 @@ final class PDFController: ObservableObject {
     let view = PDFView()
     private var observer: NSObjectProtocol?
 
-    func load(_ url: URL) {
+    func clear() {
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
-        guard let doc = PDFDocument(url: url) else { failed = true; pageCount = 0; return }
+        view.document = nil
+        pageCount = 0
+        page = 1
+        failed = true
+    }
+
+    func load(_ url: URL) {
+        clear()
+        guard let doc = PDFDocument(url: url), !doc.isLocked, doc.pageCount > 0 else { return }
         failed = false
         view.document = doc
         view.autoScales = true
@@ -579,7 +652,7 @@ struct LinkEmbed: View {
             }
             Spacer()
             if fetching { ProgressView().controlSize(.small) }
-            else if model.block.linkTitle.isEmpty {
+            else if model.block.linkTitle.isEmpty, model.textView?.isEditable == true {
                 Button("Get Title") { fetch() }.help("Contacts \(URL(string: model.block.url)?.host ?? "the website") once to read the page title. Nothing is fetched unless you ask.")
             }
             Button("Open") { if let url = URL(string: model.block.url), Validation.safeLink(model.block.url) != nil { NSWorkspace.shared.open(url) } }
@@ -606,17 +679,34 @@ struct LinkEmbed: View {
 
 /// Explicit, user-initiated fetch of a page's title and description. Bounded, http(s) only, no cookies, nothing executed.
 enum LinkMetadataFetcher {
-    static func fetch(_ url: URL) async -> (title: String, summary: String)? {
+    private static let byteLimit = 262_144
+
+    static func fetch(_ url: URL, configuration config: URLSessionConfiguration = .ephemeral) async -> (title: String, summary: String)? {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return nil }
-        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
+        config.urlCache = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
         var request = URLRequest(url: url)
-        request.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
-        guard let (data, response) = try? await URLSession(configuration: config).data(for: request),
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
-        return parse(String(decoding: data.prefix(262_144), as: UTF8.self))
+        request.setValue("bytes=0-\(byteLimit - 1)", forHTTPHeaderField: "Range")
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            // Range is advisory. Stop even when the server sends an open-ended 200 response.
+            var data = Data()
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count == byteLimit {
+                    bytes.task.cancel()
+                    break
+                }
+            }
+            return parse(String(decoding: data, as: UTF8.self))
+        } catch {
+            return nil
+        }
     }
 
     static func parse(_ html: String) -> (title: String, summary: String)? {
