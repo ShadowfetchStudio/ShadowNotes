@@ -2,6 +2,12 @@
 
 A native, offline notebook for Apple silicon and Intel Macs targeting macOS 14 or later. This branch is under [local review](Docs/ManualChecks.md). Distribution is blocked. Build 2 is withdrawn due to nested notebook permissions.
 
+## Recover the program
+
+ShadowNotes 1.2.0 (build 6) is a review candidate. To restore from source, clone this branch and follow Build and run below. The generated Xcode project is recreated by XcodeGen. A local build does not require the studio’s signing account. For a signed recovery archive, download the ZIP and SHA256.txt from the corresponding GitHub draft with a maintainer account. In the download folder, run `shasum -a 256 -c SHA256.txt`. After a match, expand the ZIP and copy ShadowNotes.app to Applications. Preserve any previous application and back up your entire notebook folder before upgrading.
+
+GitHub stores the program. Your notes, linked originals and credentials need separate backups.
+
 ## First five minutes
 
 1. Open ShadowNotes and type in the first note. Use ⌘N for another note, ⇧⌘N for a notebook, ⌃⌘N for quick capture, or ⌃⌘E to expand the active note to fill the window.
@@ -34,6 +40,10 @@ xcodebuild -scheme ShadowNotes -derivedDataPath "build/UI-$run_id" \
   -destination "platform=macOS,arch=$(uname -m)" -parallel-testing-enabled NO \
   -resultBundlePath "build/UI-$run_id.xcresult" "SHADOWNOTES_QA_SUFFIX=.QA$run_id" test
 ```
+
+## Recover missing search results
+
+In Settings → Storage & Backups → Maintenance, choose **Check Database**. It checks SQLite structure and whether search entries match live item IDs and counts. It cannot confirm every indexed word. If entries are missing or results are stale, choose **Rebuild Search Index**, wait for completion, then check again. Cancellation rolls back the current batch. Retry to finish. If the database check itself fails, stop editing, preserve your last good backup and follow Storage & Recovery.
 
 ## Storage and recovery
 

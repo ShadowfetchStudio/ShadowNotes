@@ -150,3 +150,66 @@ final class AcceptanceMigrationTests: StoreTestCase {
         XCTAssertTrue(reader.search(SearchQuery(text: "Firstword")).isEmpty)
     }
 }
+
+extension AcceptanceMigrationTests {
+    private func repairCurrentIndex(_ index: String) throws {
+        let directory = try fixture(4, index: index)
+        let library = try Store(root: directory.appendingPathComponent("workspace"))
+        XCTAssertNil(library.integrityProblem())
+        XCTAssertFalse(try library.searchIndexIsAligned())
+        var polls = 0
+        var progress: [Double] = []
+        try library.rebuildSearchIndex(progress: { progress.append($0) }, isCancelled: {
+            polls += 1
+            return polls >= 5
+        })
+        XCTAssertEqual(polls, 5)
+        XCTAssertTrue(progress.isEmpty)
+        XCTAssertFalse(try library.searchIndexIsAligned())
+        XCTAssertEqual(library.indexedItemCount, index == "empty" ? 0 : 6)
+        try library.rebuildSearchIndex(progress: { progress.append($0) })
+        XCTAssertEqual(progress, [1])
+        XCTAssertTrue(try library.searchIndexIsAligned())
+        library.close()
+        try verify(directory)
+    }
+
+    func testCurrentEmptyIndexCancelAndRetry() throws { try repairCurrentIndex("empty") }
+    func testCurrentReversedIndexCancelAndRetry() throws { try repairCurrentIndex("reversed") }
+
+    func testSearchAlignmentRejectsNullOrOrphanAndTrash() throws {
+        XCTAssertTrue(try store.searchIndexIsAligned())
+        _ = try store.createNote(in: nil, title: "One")
+        for sql in ["UPDATE search SET item_id=NULL", "UPDATE search SET rowid=99",
+                    "UPDATE items SET trashed_at=1"] {
+            try store.db.run(sql)
+            XCTAssertFalse(try store.searchIndexIsAligned())
+            try store.rebuildSearchIndex()
+            XCTAssertTrue(try store.searchIndexIsAligned())
+        }
+    }
+
+    func testSearchCheckReportsUnavailableTable() throws {
+        try store.db.run("DROP TABLE search")
+        XCTAssertThrowsError(try store.searchIndexIsAligned())
+    }
+}
+
+extension AcceptanceMigrationTests {
+    func testCancelDuringSecondSearchBatchPreservesFirstBatch() throws {
+        for n in 0..<220 { _ = try store.createNote(in: nil, title: "Entry \(n)") }
+        try store.db.run("DELETE FROM search")
+        var progress: [Double] = []
+        var polls = 0
+        try store.rebuildSearchIndex(progress: { progress.append($0) }, isCancelled: {
+            if !progress.isEmpty { polls += 1 }
+            return polls >= 5
+        })
+        XCTAssertEqual(store.indexedItemCount, 200)
+        XCTAssertFalse(progress.contains(1))
+        try store.rebuildSearchIndex(progress: { progress.append($0) })
+        XCTAssertEqual(progress.filter { $0 == 1 }.count, 1)
+        XCTAssertTrue(try store.searchIndexIsAligned())
+        XCTAssertEqual(store.indexedItemCount, 220)
+    }
+}

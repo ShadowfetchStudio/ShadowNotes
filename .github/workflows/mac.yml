@@ -8,6 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
+      - run: python3 -B Scripts/Acceptance/test_acceptance.py
       - run: bash Scripts/test.sh
       - run: xcodegen generate
       - run: xcodebuild -scheme ShadowNotes -configuration Release -derivedDataPath build/DD build

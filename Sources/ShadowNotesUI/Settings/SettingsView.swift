@@ -443,9 +443,13 @@ private struct StorageSettings: View {
             SettingsGroup(title: "Maintenance") {
                 HStack {
                     Button("Check Database") { checkDatabase() }
+                        .accessibilityHint("Checks database structure and search entries without changing notes.")
                     Button("Rebuild Search Index") { rebuildIndex() }
+                        .accessibilityHint("Recreates search entries from your library. You can cancel and retry.")
                 }
                 .disabled(job.isRunning)
+                Text("Missing results? Check Database first. Rebuild Search Index refreshes search without editing notes.")
+                    .settingsCaption()
                 HStack {
                     Button("Clear Caches") { clearCaches() }
                     Button("Free Unused Storage") { collectGarbage() }
@@ -572,12 +576,20 @@ private struct StorageSettings: View {
 
     private func checkDatabase() {
         let store = services.store
-        job.run("Checking the database…", work: { _, _ in store.integrityProblem() }, done: { outcome in
-            if case .success(let problem) = outcome {
-                if let problem {
-                    showRecovery = true
-                    show("Stop editing and keep your last good backup. See Settings → Storage & Backups → Storage & Recovery. Database problem: \(problem)", problem: true)
-                } else { show("The database is healthy.") }
+        job.run("Checking database and search entries…", work: { _, _ -> (Bool, Bool) in
+            guard store.integrityProblem() == nil else { return (false, false) }
+            return (true, try store.searchIndexIsAligned())
+        }, done: { outcome in
+            switch outcome {
+            case .success((false, _)):
+                showRecovery = true
+                show("Stop editing and keep your last good backup. See Storage & Recovery. The database check did not pass.", problem: true)
+            case .success((true, false)):
+                show("Choose Rebuild Search Index, then check again. Search entries are missing or out of sync.", problem: true)
+            case .success((true, true)):
+                show("Database structure and search entry counts and IDs match.")
+            case .failure:
+                show("Search entries couldn’t be checked. Retry Check Database. If this continues, keep your last good backup.", problem: true)
             }
         })
     }
@@ -587,11 +599,15 @@ private struct StorageSettings: View {
         let store = services.store
         job.run("Rebuilding the search index…", cancellable: true, work: { progress, cancelled -> Bool in
             try store.rebuildSearchIndex(progress: progress, isCancelled: cancelled)
+            if cancelled() { return true }
+            guard try store.searchIndexIsAligned() else {
+                throw StorageError("index_incomplete", "Run Check Database before trying again.")
+            }
             return cancelled()
         }, done: { outcome in
             switch outcome {
             case .success(let cancelled):
-                show(cancelled ? "Rebuilding was cancelled. Search may be incomplete until you rebuild again." : "Search index rebuilt: \(services.store.indexedItemCount) items.", problem: cancelled)
+                show(cancelled ? "Rebuilding was cancelled. Search may be incomplete until you rebuild again." : "Search index rebuilt and checked.", problem: cancelled)
             case .failure(let e): show("The search index could not be rebuilt. \(describe(e))", problem: true)
             }
         })

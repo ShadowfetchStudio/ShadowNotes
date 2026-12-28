@@ -1,3 +1,9 @@
+# 1.2.0 (Build 6) · review candidate
+
+- Check Database now distinguishes missing or mismatched search entries from database damage. Maintenance includes recovery instructions and accessibility hints.
+- Cancelling a rebuild rolls back the current batch or full realignment. Completion is reported once after cleanup.
+- Regression coverage includes current-format index damage, interrupted repair, retry and reopening.
+
 # Unreleased · Native notebook review
 
 - Open straight into writing, return to the last item and capture from another app. Added keyboard routes to the item list, Trash, media and board editing.

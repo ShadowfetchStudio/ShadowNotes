@@ -484,10 +484,14 @@ extension Store {
         }
     }
 
-    private func replaceSearchRows() throws {
+    private func replaceSearchRows(isCancelled: () -> Bool = { false }) throws {
         let ids = try db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") }
         try db.run("DELETE FROM search")
-        for id in ids { try insertSearchEntry(id) }
+        for id in ids {
+            if isCancelled() { throw CancellationError() }
+            try insertSearchEntry(id)
+        }
+        if isCancelled() { throw CancellationError() }
     }
 
     /// Store the work marker in the same transaction as the edit. An abrupt
@@ -523,33 +527,56 @@ extension Store {
         }
     }
 
-    /// Replace rows in transactions so cancellation never clears unprocessed results.
+    // FTS rowids are unique. If all entries match live items, equal counts
+    // prove coverage too. This checks membership, not the indexed text.
+    private func hasInvalidSearchRows() throws -> Bool {
+        try db.scalarInt("""
+            SELECT EXISTS(SELECT 1 FROM search LEFT JOIN items i ON i.rowid = search.rowid
+                WHERE i.id IS NULL OR i.id IS NOT search.item_id OR i.trashed_at IS NOT NULL)
+            """) != 0
+    }
+
+    public func searchIndexIsAligned() throws -> Bool {
+        try sync {
+            try db.readSnapshot {
+                guard try !hasInvalidSearchRows() else { return false }
+                return try db.scalarInt("SELECT count(*) FROM search") ==
+                    db.scalarInt("SELECT count(*) FROM items WHERE trashed_at IS NULL")
+            }
+        }
+    }
+
+    /// Roll back the active transaction on cancellation. Earlier batches stay valid.
     public func rebuildSearchIndex(progress: ((Double) -> Void)? = nil, isCancelled: () -> Bool = { false }) throws {
         guard !isCancelled() else { return }
-        let realigned = try sync {
-            guard try db.scalarInt("""
-                SELECT EXISTS(SELECT 1 FROM search LEFT JOIN items i ON i.rowid = search.rowid
-                    WHERE i.id IS NULL OR i.id != search.item_id)
-                """) != 0 else { return false }
-            try db.transaction { try replaceSearchRows() }
-            return true
-        }
-        if realigned { progress?(1); return }
-        let ids = try sync { try db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") } }
-        for (i, chunk) in stride(from: 0, to: ids.count, by: 200).map({ Array(ids[$0..<min($0 + 200, ids.count)]) }).enumerated() {
-            if isCancelled() { return }
-            try sync {
-                try db.transaction {
-                    for id in chunk {
-                        try reindex(id)
-                    }
-                }
+        do {
+            let realigned = try sync {
+                guard try hasInvalidSearchRows() else { return false }
+                try db.transaction { try replaceSearchRows(isCancelled: isCancelled) }
+                return true
             }
-            progress?(min(1, Double((i + 1) * 200) / Double(max(ids.count, 1))))
+            if !realigned {
+                let ids = try sync { try db.query("SELECT id FROM items WHERE trashed_at IS NULL") { $0.uuid("id") } }
+                for start in stride(from: 0, to: ids.count, by: 200) {
+                    let end = min(start + 200, ids.count)
+                    try sync {
+                        try db.transaction {
+                            for id in ids[start..<end] {
+                                if isCancelled() { throw CancellationError() }
+                                try reindex(id)
+                            }
+                            if isCancelled() { throw CancellationError() }
+                        }
+                    }
+                    if end < ids.count { progress?(Double(end) / Double(ids.count)) }
+                }
+                guard !isCancelled() else { return }
+                try sync { try db.run("DELETE FROM search WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NULL)") }
+            }
+            progress?(1)
+        } catch is CancellationError {
+            return
         }
-        guard !isCancelled() else { return }
-        try sync { try db.run("DELETE FROM search WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NULL)") }
-        progress?(1)
     }
 
     public var indexedItemCount: Int { sync { (try? db.scalarInt("SELECT COUNT(*) FROM search")) ?? 0 } }

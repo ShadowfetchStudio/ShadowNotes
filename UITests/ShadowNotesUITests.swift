@@ -492,7 +492,7 @@ final class ShadowNotesUITests: XCTestCase {
         let summary = app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", "already here and skipped")).firstMatch
         XCTAssertTrue(summary.waitForExistence(timeout: 10))
         app.buttons["Check Database"].firstMatch.click()
-        XCTAssertTrue(app.staticTexts["The database is healthy."].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Database structure and search entry counts and IDs match."].firstMatch.waitForExistence(timeout: 6))
         app.buttons["Rebuild Search Index"].firstMatch.click()
         let rebuilt = app.staticTexts.matching(NSPredicate(format: "value BEGINSWITH %@", "Search index rebuilt")).firstMatch
         XCTAssertTrue(rebuilt.waitForExistence(timeout: 8))
