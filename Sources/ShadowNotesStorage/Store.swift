@@ -219,10 +219,14 @@ public final class Store: @unchecked Sendable {
 
     /// Runs SQLite's full integrity check. Returns nil when healthy, otherwise a description.
     public func integrityProblem() -> String? {
-        // Inspect the committed library without holding up editor reads and saves.
+        // Keep the store open during the check, without taking the editor lock.
+        // Reusing a reader across bulk commits can give a stale FTS checksum.
         searchSync { reader in
-            guard reader.isOpen else { return "check failed" }
-            let rows = (try? reader.query("PRAGMA integrity_check") { $0.string("integrity_check") }) ?? ["check failed"]
+            guard reader.isOpen, let scan = try? Database(path: paths.database.path, readOnly: true) else {
+                return "check failed"
+            }
+            defer { scan.close() }
+            let rows = (try? scan.query("PRAGMA integrity_check") { $0.string("integrity_check") }) ?? ["check failed"]
             return rows == ["ok"] ? nil : rows.prefix(5).joined(separator: "; ")
         }
     }
