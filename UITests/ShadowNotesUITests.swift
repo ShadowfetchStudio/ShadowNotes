@@ -1007,7 +1007,7 @@ final class ShadowNotesUITests: XCTestCase {
         // The system may capitalise the first word of a line (a Keyboard setting on this Mac), so compare without case.
         XCTAssertTrue((body.value as? String ?? "").lowercased().contains("savannah logistics"))
         XCTAssertFalse((body.value as? String ?? "").contains("# "), "the heading shortcut should be applied, not left as text")
-        XCTAssertTrue(containing("Saved").waitForExistence(timeout: 6))
+        value("Saved", in: app.staticTexts["Save status"].firstMatch, timeout: 6)
 
         app.typeKey("f", modifierFlags: [.command, .option])
         let search = app.textFields["Search all notes"]
@@ -1017,7 +1017,7 @@ final class ShadowNotesUITests: XCTestCase {
 
         app.terminate()
         app = launch()
-        XCTAssertTrue(containing("Quarterly zebra plan").waitForExistence(timeout: 10), "The note should survive a relaunch")
+        value("Quarterly zebra plan", in: named("Note title"))
     }
 
     func testNewBoardFromTemplate() throws {

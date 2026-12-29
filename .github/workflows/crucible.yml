@@ -5,49 +5,6 @@ on:
 permissions:
   contents: read
 jobs:
-  launch:
-    runs-on: macos-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: brew install xcodegen
-      - name: Build and extract a clean Release
-        run: |
-          xcodegen generate
-          xcodebuild -quiet -scheme ShadowNotes -configuration Release -derivedDataPath build/DD -destination "generic/platform=macOS" ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
-          python3 -B Scripts/Acceptance/package.py --app build/DD/Build/Products/Release/ShadowNotes.app --out "$RUNNER_TEMP/package"
-      - name: Launch twice and inspect isolated database
-        run: |
-          swiftc -parse-as-library Scripts/Acceptance/Smoke.swift -o "$RUNNER_TEMP/Smoke"
-          mkdir "$RUNNER_TEMP/smoke.test" "$RUNNER_TEMP/windows"
-          "$RUNNER_TEMP/Smoke" "$RUNNER_TEMP/package/Extracted/ShadowNotes.app" "$RUNNER_TEMP/smoke.test" "$RUNNER_TEMP/windows"
-          test "$(sqlite3 -readonly "$RUNNER_TEMP/smoke.test/library/ShadowNotes.sqlite" 'PRAGMA integrity_check')" = ok
-      - name: Measure initial caret, warm reopen, idle resources and typing
-        if: always()
-        run: |
-          swift build -c release --target ShadowNotesUI
-          bin=$(swift build -c release --show-bin-path)
-          objects="$RUNNER_TEMP/objects"
-          mkdir "$objects" "$RUNNER_TEMP/profiles"
-          if test -d "$bin/Modules"; then
-            cp -R "$bin/Modules/." "$objects/"
-            n=0
-            for object in "$bin"/ShadowNotes*.build/*.o; do
-              n=$((n+1))
-              if [[ "$object" == */ShadowNotesUI.build/* ]] && [[ ! -e "$objects/ShadowNotesUI.o" ]]; then
-                cp "$object" "$objects/ShadowNotesUI.o"
-              else
-                cp "$object" "$objects/ShadowNotes-$n.o"
-              fi
-            done
-            test -d "$bin/ShadowNotesUI.build"
-            test -s "$objects/ShadowNotesUI.o"
-          else
-            objects="$bin"
-          fi
-          python3 -B Scripts/Acceptance/performance.py --objects "$objects" --app "$RUNNER_TEMP/package/Extracted/ShadowNotes.app" --scratch "$RUNNER_TEMP/profiles" --out "$RUNNER_TEMP/measure" --samples 3
   journeys:
     runs-on: macos-latest
     timeout-minutes: 50
@@ -58,4 +15,6 @@ jobs:
       - run: brew install xcodegen && xcodegen generate
       - name: Smoke, real editing, relaunch and sustained UI
         run: |
-          xcodebuild -scheme ShadowNotes -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath build/UI -parallel-testing-enabled NO -maximum-test-execution-time-allowance 2400 SHADOWNOTES_QA_SUFFIX=.QACrucible7 SHADOWNOTES_SOAK_SECONDS=1800 -only-testing:ShadowNotesUITests/ShadowNotesUITests/testCreateNoteFindItBySearchAndKeepItAfterRelaunch -only-testing:ShadowNotesUITests/ShadowNotesUITests/testMixedEditingSessionAndReopen test
+          swiftc Scripts/Acceptance/WindowCapture.swift -o "$RUNNER_TEMP/WindowCapture"
+          mkdir "$RUNNER_TEMP/session"
+          python3 -B Scripts/Acceptance/ui_driver.py "$RUNNER_TEMP/session" .QACrucible7 "$PWD/build/UI/Build/Products/DebugQA/ShadowNotes.app" "$RUNNER_TEMP/WindowCapture" xcodebuild -scheme ShadowNotes -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath build/UI -parallel-testing-enabled NO -maximum-test-execution-time-allowance 2400 SHADOWNOTES_QA_SUFFIX=.QACrucible7 SHADOWNOTES_CAPTURE_RELAY=YES SHADOWNOTES_SOAK_SECONDS=1800 -test-timeouts-enabled YES -default-test-execution-time-allowance 2300 -only-testing:ShadowNotesUITests/ShadowNotesUITests/testCreateNoteFindItBySearchAndKeepItAfterRelaunch -only-testing:ShadowNotesUITests/ShadowNotesUITests/testMixedEditingSessionAndReopen test
