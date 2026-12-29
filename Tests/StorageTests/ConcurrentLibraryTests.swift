@@ -146,3 +146,18 @@ extension ConcurrentLibraryTests {
         XCTAssertThrowsError(try store.searchIndexIsAligned())
     }
 }
+
+extension ConcurrentLibraryTests {
+    func testIntegrityScanRefreshesAfterBulkCommit() throws {
+        XCTAssertNil(store.integrityProblem())
+        try store.db.transaction {
+            for i in 0..<500 {
+                _ = try store.createNote(in: nil, title: "Fixture \(i)")
+            }
+        }
+        XCTAssertEqual(store.indexedItemCount, 500)
+        XCTAssertNil(store.integrityProblem())
+        XCTAssertTrue(try store.searchIndexIsAligned())
+        XCTAssertEqual(store.search(SearchQuery(text: "Fixture", limit: 500)).count, 500)
+    }
+}
