@@ -219,8 +219,10 @@ public final class Store: @unchecked Sendable {
 
     /// Runs SQLite's full integrity check. Returns nil when healthy, otherwise a description.
     public func integrityProblem() -> String? {
-        sync {
-            let rows = (try? db.query("PRAGMA integrity_check") { $0.string("integrity_check") }) ?? ["check failed"]
+        // Inspect the committed library without holding up editor reads and saves.
+        searchSync { reader in
+            guard reader.isOpen else { return "check failed" }
+            let rows = (try? reader.query("PRAGMA integrity_check") { $0.string("integrity_check") }) ?? ["check failed"]
             return rows == ["ok"] ? nil : rows.prefix(5).joined(separator: "; ")
         }
     }

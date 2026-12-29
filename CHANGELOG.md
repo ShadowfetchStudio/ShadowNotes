@@ -1,3 +1,8 @@
+# 1.2.0 (Build 7) · Crucible candidate
+
+- Database and search membership checks read committed data through the existing read-only connection, leaving note lookup and saving available during maintenance. Checks can still queue behind searches.
+- Added regression coverage for concurrent maintenance, committed snapshots and checks after a library closes.
+
 # 1.2.0 (Build 6) · review candidate
 
 - Sidebar counts use stronger ink and heavier digits for readability in inactive windows.

@@ -529,7 +529,7 @@ extension Store {
 
     // FTS rowids are unique. If all entries match live items, equal counts
     // prove coverage too. This checks membership, not the indexed text.
-    private func hasInvalidSearchRows() throws -> Bool {
+    private func hasInvalidSearchRows(in db: Database) throws -> Bool {
         try db.scalarInt("""
             SELECT EXISTS(SELECT 1 FROM search LEFT JOIN items i ON i.rowid = search.rowid
                 WHERE i.id IS NULL OR i.id IS NOT search.item_id OR i.trashed_at IS NOT NULL)
@@ -537,9 +537,10 @@ extension Store {
     }
 
     public func searchIndexIsAligned() throws -> Bool {
-        try sync {
-            try db.readSnapshot {
-                guard try !hasInvalidSearchRows() else { return false }
+        try searchSync { db in
+            guard db.isOpen else { throw StorageError("closed", "The library is closed.") }
+            return try db.readSnapshot {
+                guard try !hasInvalidSearchRows(in: db) else { return false }
                 return try db.scalarInt("SELECT count(*) FROM search") ==
                     db.scalarInt("SELECT count(*) FROM items WHERE trashed_at IS NULL")
             }
@@ -551,7 +552,7 @@ extension Store {
         guard !isCancelled() else { return }
         do {
             let realigned = try sync {
-                guard try hasInvalidSearchRows() else { return false }
+                guard try hasInvalidSearchRows(in: db) else { return false }
                 try db.transaction { try replaceSearchRows(isCancelled: isCancelled) }
                 return true
             }

@@ -118,3 +118,31 @@ extension ConcurrentLibraryTests {
         XCTAssertTrue(try XCTUnwrap(store.item(board.id)).excerpt.contains("High tide"))
     }
 }
+
+extension ConcurrentLibraryTests {
+    func testMaintenanceReadsCommittedSnapshotWhileWriterIsBusy() throws {
+        let library = try XCTUnwrap(store)
+        _ = try library.createNote(in: nil, title: "Committed")
+        let finished = DispatchSemaphore(value: 0)
+        try library.sync {
+            try library.db.transaction {
+                try library.db.run("DELETE FROM search")
+                DispatchQueue.global().async {
+                    defer { finished.signal() }
+                    XCTAssertNil(library.integrityProblem())
+                    XCTAssertEqual(try? library.searchIndexIsAligned(), true)
+                }
+                XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+            }
+        }
+        XCTAssertFalse(try library.searchIndexIsAligned())
+        try library.rebuildSearchIndex()
+        XCTAssertTrue(try library.searchIndexIsAligned())
+    }
+
+    func testMaintenanceDoesNotReportSuccessAfterClose() {
+        store.close()
+        XCTAssertNotNil(store.integrityProblem())
+        XCTAssertThrowsError(try store.searchIndexIsAligned())
+    }
+}

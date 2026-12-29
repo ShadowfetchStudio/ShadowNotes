@@ -4,7 +4,7 @@ A native, offline notebook for Apple silicon and Intel Macs targeting macOS 14 o
 
 ## Recover the program
 
-ShadowNotes 1.2.0 (build 6) is a review candidate. To restore from source, clone this branch and follow Build and run below. The generated Xcode project is recreated by XcodeGen. A local build does not require the studio’s signing account. For a signed recovery archive, download the ZIP and SHA256.txt from the corresponding GitHub draft with a maintainer account. In the download folder, run `shasum -a 256 -c SHA256.txt`. After a match, expand the ZIP and copy ShadowNotes.app to Applications. Preserve any previous application and back up your entire notebook folder before upgrading.
+ShadowNotes 1.2.0 (build 7) is a review candidate. To restore from source, clone this branch and follow Build and run below. The generated Xcode project is recreated by XcodeGen. A local build does not require the studio’s signing account. For a signed recovery archive, download the ZIP and SHA256.txt from the corresponding GitHub draft with a maintainer account. In the download folder, run `shasum -a 256 -c SHA256.txt`. After a match, expand the ZIP and copy ShadowNotes.app to Applications. Preserve any previous application and back up your entire notebook folder before upgrading.
 
 GitHub stores the program. Your notes, linked originals and credentials need separate backups.
 
