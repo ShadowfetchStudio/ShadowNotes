@@ -1,0 +1,39 @@
+name: Disposable Mac qualification
+on:
+  push:
+    branches: [qa/crucible-build6]
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - name: Build and extract a clean Release
+        run: |
+          xcodegen generate
+          xcodebuild -quiet -scheme ShadowNotes -configuration Release -derivedDataPath build/DD CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
+          python3 -B Scripts/Acceptance/package.py --app build/DD/Build/Products/Release/ShadowNotes.app --out "$RUNNER_TEMP/package"
+      - name: Launch twice and inspect isolated database
+        run: |
+          swiftc -parse-as-library Scripts/Acceptance/Smoke.swift -o "$RUNNER_TEMP/Smoke"
+          mkdir "$RUNNER_TEMP/smoke.test" "$RUNNER_TEMP/windows"
+          "$RUNNER_TEMP/Smoke" "$RUNNER_TEMP/package/Extracted/ShadowNotes.app" "$RUNNER_TEMP/smoke.test" "$RUNNER_TEMP/windows"
+          test "$(sqlite3 -readonly "$RUNNER_TEMP/smoke.test/library/ShadowNotes.sqlite" 'PRAGMA integrity_check')" = ok
+  typing:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure 100k-character editor and 10k-note search
+        run: |
+          swift build -c release --target ShadowNotesUI
+          swiftc -O -parse-as-library Scripts/Acceptance/Measure.swift -I .build/release .build/release/ShadowNotes*.o -lsqlite3 -o "$RUNNER_TEMP/Measure"
+          export SHADOWNOTES_WORKSPACE="$RUNNER_TEMP/library" SHADOWNOTES_DISABLE_PET=1
+          /usr/bin/time -l "$RUNNER_TEMP/Measure" "$RUNNER_TEMP/measure.json" measure
